@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — update limits, archive fidelity and validated update plans
+## 0.5.2 — validated update plans and tree-faithful archive fallback
 
 - **Large remote updates are diagnosed before confirmation.** Every skill admission limit now produces a structured `LimitViolation` with the offending path, actual size/count, configured limit and remediation. The RPC error envelope forwards `details.violations`, and the update/skill cards distinguish “available” from “available but blocked by settings”.
 - **Two-stage update flow.** `prepare-update` downloads and verifies the target revision, applies the same selection/limit checks used by install, computes the file diff and returns a short-lived `UpdatePlan`. The update dialog confirms with `planId`, and `update-start` consumes that plan; expired, replayed or mismatched plans fail with `stale-plan`. Batch jobs prepare each item as they reach it and report blocked items separately from failures.
