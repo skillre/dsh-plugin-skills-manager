@@ -9,7 +9,8 @@ import { fail, hasCode, throwIfAborted } from './errors.js'
 
 export const STATE_DIR = '.skills-manager'
 export interface BundleFile { path: string; bytes: Uint8Array; executable: boolean }
-export interface Snapshot { files: BundleFile[]; fingerprint: string; gitTreeHash: string; totalBytes: number }
+export interface SnapshotFile { path: string; size: number; executable: boolean; sha: string }
+export interface Snapshot { files: SnapshotFile[]; fingerprint: string; gitTreeHash: string; totalBytes: number }
 export interface StoreState { version: 1; records: Record<string, Provenance>; backups: Backup[] }
 const provenanceSchema = z.object({
   kind: z.enum(['github', 'well-known']).optional(),
@@ -17,6 +18,7 @@ const provenanceSchema = z.object({
   commit: z.string().max(100).optional(), treeHash: z.string().regex(/^[0-9a-f]{40}$/).optional(),
   digest: z.string().regex(/^sha256:[0-9a-f]{64}$/).optional(), sourceBaseUrl: z.string().min(1).max(2048).optional(), skillName: z.string().min(1).max(200).optional(),
   fingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(), installedAt: z.string().optional(), updatedAt: z.string().optional(), imported: z.boolean().optional(),
+  treeSource: z.enum(['api', 'archive']).optional(),
 }).strict()
 const backupSchema = z.object({ id: z.string().uuid(), rootId: z.string(), entry: z.string(), name: z.string(), action: z.enum(['update', 'remove']), createdAt: z.string(), sizeBytes: z.number().int().nonnegative().optional(), fileCount: z.number().int().nonnegative().optional(), source: provenanceSchema.optional() }).strict()
 const storeSchema = z.object({ version: z.literal(1), records: z.record(z.string(), provenanceSchema), backups: z.array(backupSchema).max(10000) }).strict()
@@ -76,63 +78,137 @@ export async function readBytes(path: string, limit: number, signal?: AbortSigna
     return Buffer.concat(chunks, length)
   } finally { await handle.close() }
 }
+export async function readPrefix(path: string, limit: number, signal?: AbortSignal): Promise<Uint8Array> {
+  throwIfAborted(signal)
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) fail('unsafe-path', 'A skill resource is not a regular file.')
+    const size = Math.min(info.size, limit)
+    const bytes = Buffer.alloc(size)
+    let offset = 0
+    while (offset < size) {
+      throwIfAborted(signal)
+      const { bytesRead } = await handle.read(bytes, offset, Math.min(65536, size - offset), offset)
+      if (!bytesRead) break
+      offset += bytesRead
+    }
+    return bytes.subarray(0, offset)
+  } finally { await handle.close() }
+}
 export function gitBlobHash(bytes: Uint8Array): string {
   return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')
 }
 export function bundleFingerprint(files: readonly BundleFile[]): string {
+  return fingerprintEntries(files.map(file => ({ path: file.path, executable: file.executable, sha: gitBlobHash(file.bytes) })))
+}
+export function manifestFingerprint(files: readonly Pick<SnapshotFile, 'path' | 'executable' | 'sha'>[]): string {
+  return fingerprintEntries(files)
+}
+function fingerprintEntries(files: readonly { path: string; executable: boolean; sha: string }[]): string {
   const hash = createHash('sha256')
-  for (const file of [...files].sort((a, b) => a.path.localeCompare(b.path, 'en'))) hash.update(`${file.path}\0${file.executable ? 'x' : '-'}\0${gitBlobHash(file.bytes)}\n`)
+  for (const file of [...files].sort((a, b) => a.path.localeCompare(b.path, 'en'))) hash.update(`${file.path}\0${file.executable ? 'x' : '-'}\0${file.sha}\n`)
   return hash.digest('hex')
 }
 export function gitTreeHash(files: readonly BundleFile[]): string {
+  return gitTreeHashFromEntries(files.map(file => ({ path: file.path, sha: gitBlobHash(file.bytes), mode: file.executable ? '100755' : '100644' })))
+}
+export function gitTreeHashFromEntries(entries: readonly { path: string; sha: string; mode: string }[]): string {
   function tree(prefix: string): string {
-    const children = new Map<string, { directory: boolean; sha: string; executable: boolean }>()
-    for (const file of files) {
-      if (!file.path.startsWith(prefix)) continue
-      const tail = file.path.slice(prefix.length)
+    const children = new Map<string, { directory: boolean; sha: string; mode: string }>()
+    for (const entry of entries) {
+      if (!entry.path.startsWith(prefix)) continue
+      const tail = entry.path.slice(prefix.length)
       const slash = tail.indexOf('/')
-      if (slash < 0) children.set(tail, { directory: false, sha: gitBlobHash(file.bytes), executable: file.executable })
+      if (slash < 0) children.set(tail, { directory: false, sha: entry.sha, mode: entry.mode })
       else {
         const part = tail.slice(0, slash)
-        if (!children.has(part)) children.set(part, { directory: true, sha: tree(`${prefix}${part}/`), executable: false })
+        if (!children.has(part)) children.set(part, { directory: true, sha: tree(`${prefix}${part}/`), mode: '40000' })
       }
     }
-    const entries = [...children].sort(([an, av], [bn, bv]) => Buffer.compare(Buffer.from(an + (av.directory ? '/' : '')), Buffer.from(bn + (bv.directory ? '/' : ''))))
-    const body = Buffer.concat(entries.map(([name, value]) => Buffer.concat([Buffer.from(`${value.directory ? '40000' : value.executable ? '100755' : '100644'} ${name}\0`), Buffer.from(value.sha, 'hex')])))
+    const sortedEntries = [...children].sort(([an, av], [bn, bv]) => Buffer.compare(Buffer.from(an + (av.directory ? '/' : '')), Buffer.from(bn + (bv.directory ? '/' : ''))))
+    const body = Buffer.concat(sortedEntries.map(([name, value]) => Buffer.concat([Buffer.from(`${value.mode} ${name}\0`), Buffer.from(value.sha, 'hex')])))
     return createHash('sha1').update(`tree ${body.length}\0`).update(body).digest('hex')
   }
   return tree('')
 }
+async function fileDigest(path: string, initialSize: number, signal?: AbortSignal): Promise<string> {
+  throwIfAborted(signal)
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) fail('unsafe-path', 'A skill resource is not a regular file.')
+    if (info.size !== initialSize) fail('stale', 'A skill resource changed while it was being inspected.')
+    const hash = createHash('sha1').update(`blob ${initialSize}\0`)
+    let length = 0
+    const buffer = Buffer.alloc(65536)
+    for (;;) {
+      throwIfAborted(signal)
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, length)
+      if (!bytesRead) break
+      length += bytesRead
+      if (length > initialSize) fail('stale', 'A skill resource grew while it was being inspected.')
+      hash.update(buffer.subarray(0, bytesRead))
+    }
+    if (length !== initialSize) fail('stale', 'A skill resource changed while it was being inspected.')
+    const final = await handle.stat()
+    if (final.size !== initialSize) fail('stale', 'A skill resource changed while it was being inspected.')
+    return hash.digest('hex')
+  } finally { await handle.close() }
+}
 export async function snapshotPath(path: string, config: ManagerConfig, signal?: AbortSignal): Promise<Snapshot> {
+  void config
   await assertNoSymlinkPath(path)
-  const files: BundleFile[] = []
+  const files: SnapshotFile[] = []
   let totalBytes = 0
   let visited = 0
   async function visit(absolute: string, local: string, depth: number): Promise<void> {
     throwIfAborted(signal)
-    if (++visited > config.maxBundleFiles * 4 || depth > 30) fail('limit', `Skill directory exceeds the configured traversal limit (maxBundleFiles=${config.maxBundleFiles}). Raise maxBundleFiles in the plugin configuration if you trust this skill.`)
+    if (++visited > 200000 || depth > 30) fail('limit', 'Skill directory exceeds the local inspection traversal limit. The skill was not modified.')
     const info = await lstat(absolute)
     if (info.isSymbolicLink()) fail('read-only', 'Skill bundles containing symlinks are read-only.')
     if (info.isDirectory()) {
       const entries = await readdir(absolute)
-      if (entries.length > config.maxBundleFiles * 4) fail('limit', 'Skill directory has too many entries.')
+      if (entries.length > 100000) fail('limit', 'Skill directory has too many entries to inspect safely.')
       for (const entry of entries.sort()) {
         const child = local ? `${local}/${entry}` : entry
         safeRelativePath(child)
         await visit(join(absolute, entry), child, depth + 1)
       }
     } else if (info.isFile()) {
-      if (files.length >= config.maxBundleFiles) fail('limit', `Skill bundle exceeds the configured file-count limit (maxBundleFiles=${config.maxBundleFiles}). Raise maxBundleFiles in the plugin configuration if you trust this skill.`)
-      const bytes = await readBytes(absolute, config.maxFileBytes, signal)
-      totalBytes += bytes.length
-      if (totalBytes > config.maxBundleBytes) fail('limit', `Skill bundle exceeds the configured total-size limit (maxBundleBytes=${config.maxBundleBytes}). Raise maxBundleBytes in the plugin configuration if you trust this skill.`)
-      files.push({ path: local || basename(path), bytes, executable: !!(info.mode & 0o111) })
+      if (files.length >= 200000) fail('limit', 'Skill bundle has too many files to inspect safely.')
+      const sha = await fileDigest(absolute, info.size, signal)
+      totalBytes += info.size
+      files.push({ path: local || basename(path), size: info.size, executable: !!(info.mode & 0o111), sha })
     } else fail('unsafe-path', 'Skill bundles may contain only regular files and directories.')
   }
   await visit(path, '', 0)
-  return { files, totalBytes, fingerprint: bundleFingerprint(files), gitTreeHash: gitTreeHash(files) }
+  return { files, totalBytes, fingerprint: manifestFingerprint(files), gitTreeHash: gitTreeHashFromEntries(files.map(file => ({ path: file.path, sha: file.sha, mode: file.executable ? '100755' : '100644' }))) }
 }
-export function fileSummary(snapshot: Pick<Snapshot, 'files'>): SkillFile[] { return snapshot.files.map(file => ({ path: file.path, bytes: file.bytes.length })) }
+export function fileSummary(snapshot: Pick<Snapshot, 'files'>): SkillFile[] { return snapshot.files.map(file => ({ path: file.path, bytes: file.size })) }
+export async function materializeSnapshot(rootPath: string, snapshot: Snapshot, signal?: AbortSignal): Promise<BundleFile[]> {
+  const files: BundleFile[] = []
+  for (const entry of snapshot.files) {
+    throwIfAborted(signal)
+    const path = join(rootPath, ...entry.path.split('/'))
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    try {
+      const info = await handle.stat()
+      if (!info.isFile() || info.size !== entry.size) fail('stale', 'A skill resource changed while it was being copied.')
+      const bytes = Buffer.allocUnsafe(entry.size)
+      let offset = 0
+      while (offset < entry.size) {
+        throwIfAborted(signal)
+        const result = await handle.read(bytes, offset, Math.min(65536, entry.size - offset), offset)
+        if (!result.bytesRead) break
+        offset += result.bytesRead
+      }
+      if (offset !== entry.size || gitBlobHash(bytes) !== entry.sha) fail('stale', 'A skill resource changed while it was being copied.')
+      files.push({ path: entry.path, bytes, executable: entry.executable })
+    } finally { await handle.close() }
+  }
+  return files
+}
 export function ownValue<T>(record: Record<string, T>, key: string): T | undefined {
   return Object.hasOwn(record, key) ? record[key] : undefined
 }

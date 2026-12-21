@@ -1,17 +1,19 @@
 import { lstat, readdir, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import type { ManagerConfig } from './config.js'
 import { parseRequest } from './config.js'
-import type { Backup, BatchUpdateItem, BatchUpdateResult, Catalog, JobKind, JobPhase, LocalSkill, ManagerRequest, ManagerValue, MutationResult, Provenance, PurgeResult, SkillDetail, SkillDiff, SkillDiffFile, SkillOrigin, SkillRoot, StartJobResult, UpdateCheck, UpdateJob, UpdateJobItem, UpdateProgressPhase, WellKnownInspect, WorkspaceChoice } from './types.js'
+import type { Backup, BatchUpdateItem, BatchUpdateResult, Catalog, JobKind, JobPhase, LocalSkill, ManagerRequest, ManagerValue, MutationResult, Provenance, PurgeResult, SkillDetail, SkillDiff, SkillDiffFile, SkillOrigin, SkillRoot, StartJobResult, UpdateCheck, UpdateJob, UpdateJobItem, UpdatePlan, UpdateProgressPhase, UpdateReadiness, WellKnownInspect, WorkspaceChoice } from './types.js'
 import { MUTATING_ACTIONS } from './types.js'
-import { STATE_DIR, assertNoSymlinkPath, bundleFingerprint, changeEntry, deleteEntryPermanent, fileSummary, installEntry, ownValue, pathExists, purgeBackup, purgeBackups, readBytes, readState, renameEntry, restoreEntry, safeEntry, safeRelativePath, snapshotPath, withRootWrite } from './fs-store.js'
+import { STATE_DIR, assertNoSymlinkPath, bundleFingerprint, changeEntry, deleteEntryPermanent, fileSummary, gitBlobHash, installEntry, materializeSnapshot, ownValue, pathExists, purgeBackup, purgeBackups, readBytes, readPrefix, readState, renameEntry, restoreEntry, safeEntry, safeRelativePath, snapshotPath, withRootWrite } from './fs-store.js'
 import { extractSkillBundle } from './archive.js'
 import { extractZipBundle } from './zip.js'
 import { GitHubSource, parseRef, parseRepository } from './github.js'
 import type { RepositoryTree } from './github.js'
-import type { BundleFile } from './fs-store.js'
+import type { BundleFile, Snapshot } from './fs-store.js'
 import { WellKnownSource, parseWellKnownBase } from './well-known.js'
 import { errorMessage, fail, hasCode, SkillsManagerError, throwIfAborted } from './errors.js'
+import type { LimitViolation } from './limits.js'
 import { parseSkill } from './skill-metadata.js'
 import { mapLimit } from './utils.js'
 
@@ -27,7 +29,26 @@ export interface ManagerHooks {
   registryList?: (cwd: string | undefined, signal: AbortSignal) => Promise<RegistrySkill[]>
   registryGet?: (name: string, cwd: string | undefined, signal: AbortSignal) => Promise<{ content: string } | undefined>
 }
-export type SourceProvider = Pick<GitHubSource, 'search' | 'inspect' | 'preview' | 'tree' | 'folderHashFor' | 'download' | 'clear'>
+export type SourceProvider = Pick<GitHubSource, 'search' | 'inspect' | 'preview' | 'tree' | 'folderHashFor' | 'download' | 'clear'> & {
+  readinessFor?: (tree: RepositoryTree, skillPath: string) => UpdateReadiness
+}
+interface PreparedUpdate {
+  planId: string
+  skillId: string
+  expectedFingerprint: string
+  files: BundleFile[]
+  source: Provenance
+  name: string
+  expiresAt: number
+}
+interface DownloadedUpdate {
+  files: BundleFile[]
+  source: Provenance
+  name: string
+}
+const PLAN_TTL_MS = 5 * 60 * 1000
+const PLAN_LIMIT = 4
+const BLOCKED_CODES = new Set(['limit', 'repository-limit', 'unsafe-source', 'unsupported-source'])
 const entryId = (rootId: string, entry: string) => `${rootId}::${encodeURIComponent(entry)}`
 function checkKey(source: Provenance | undefined, name: string, valid: boolean, writable: boolean): string {
   return JSON.stringify([source?.kind, source?.repository, source?.ref, source?.skillPath, source?.treeHash, source?.digest, source?.sourceBaseUrl, source?.skillName, name, valid, writable])
@@ -60,6 +81,7 @@ export class SkillsManager {
   private readonly checks = new Map<string, UpdateCheck>()
   private readonly checkKeys = new Map<string, string>()
   private readonly jobs = new Map<string, UpdateJob>()
+  private readonly preparedUpdates = new Map<string, PreparedUpdate>()
   private readonly jobTasks = new Set<Promise<void>>()
   private activeJobId: string | undefined
   private jobSeq = 0
@@ -92,6 +114,7 @@ export class SkillsManager {
     await Promise.allSettled([...this.jobTasks])
     this.checks.clear()
     this.checkKeys.clear()
+    this.preparedUpdates.clear()
     this.source.clear()
     this.wellKnown.clear()
   }
@@ -241,15 +264,22 @@ export class SkillsManager {
     if (!skill || !root) fail('not-found', 'This skill is no longer present in the selected roots. Refresh the list.')
     return { skill, root }
   }
-  private async detail(id: string, workspaceId: string | undefined, signal: AbortSignal): Promise<SkillDetail> {
+  private async detailState(id: string, workspaceId: string | undefined, signal: AbortSignal): Promise<{ detail: SkillDetail; snapshot?: Snapshot }> {
     const { skill, root } = await this.find(id, workspaceId, signal)
     if (skill.format === 'registry') {
       const selected = await this.roots(workspaceId)
       const loaded = await this.hooks.registryGet?.(skill.name, selected.cwd, signal)
       if (!loaded) fail('not-found', 'The read-only registry skill is no longer available.')
-      return { skill, content: loaded.content.slice(0, this.config.maxFileBytes), files: [], fingerprint: '', locallyModified: null, totalBytes: Buffer.byteLength(loaded.content) }
+      return { detail: { skill, content: loaded.content.slice(0, this.config.maxFileBytes), files: [], fingerprint: '', locallyModified: null, totalBytes: Buffer.byteLength(loaded.content) } }
     }
-    const content = Buffer.from(await readBytes(skill.path, this.config.maxFileBytes, signal)).toString('utf8')
+    let content: string
+    try {
+      content = Buffer.from(await readBytes(skill.path, this.config.maxFileBytes, signal)).toString('utf8')
+    } catch (error) {
+      throwIfAborted(signal)
+      if (!hasCode(error, 'limit')) throw error
+      content = `${Buffer.from(await readPrefix(skill.path, this.config.maxFileBytes, signal)).toString('utf8')}\n…`
+    }
     let files: SkillDetail['files'] = []
     let totalBytes = Buffer.byteLength(content)
     let fingerprint = ''
@@ -276,7 +306,13 @@ export class SkillsManager {
           : null
       }
     }
-    return { skill, content, files, fingerprint, locallyModified, totalBytes }
+    return {
+      detail: { skill, content, files, fingerprint, locallyModified, totalBytes },
+      ...(snapshot ? { snapshot } : {}),
+    }
+  }
+  private async detail(id: string, workspaceId: string | undefined, signal: AbortSignal): Promise<SkillDetail> {
+    return (await this.detailState(id, workspaceId, signal)).detail
   }
   private async check(workspaceId: string | undefined, id: string | undefined, signal: AbortSignal): Promise<UpdateCheck[]> {
     const epoch = this.mutationEpoch
@@ -297,14 +333,25 @@ export class SkillsManager {
             if (!source.sourceBaseUrl || !source.skillName || !source.digest) fail('untracked', 'This skill has incomplete well-known provenance; remove and reinstall it before checking updates.')
             const latestDigest = await this.wellKnown.digest(source.sourceBaseUrl, source.skillName, signal)
             if (!latestDigest) fail('source-not-found', 'The skill source no longer lists this skill.')
-            result = { id: skill.id, status: latestDigest === source.digest ? 'latest' : 'update', checkedAt, latestDigest }
+            const changed = latestDigest !== source.digest
+            result = {
+              id: skill.id, status: changed ? 'update' : 'latest', checkedAt, latestDigest,
+              ...(changed ? { readiness: { state: 'unverified', reason: 'well-known-archive', message: 'The catalog digest changed; the archive contents are checked before an update can be applied.' } as UpdateReadiness } : {}),
+            }
           } else {
             if (!source.skillPath || !source.treeHash) fail('untracked', 'This skill has incomplete GitHub provenance; reinstall it before checking updates.')
             const key = `${source.repository}@${source.ref ?? 'HEAD'}`
             if (!trees.has(key)) trees.set(key, this.source.tree(source.repository, source.ref, signal))
             const tree = await trees.get(key)!
             const latestTreeHash = this.source.folderHashFor(tree, source.skillPath)
-            result = { id: skill.id, status: latestTreeHash === source.treeHash ? 'latest' : 'update', checkedAt, latestCommit: tree.commit, latestTreeHash }
+            const changed = latestTreeHash !== source.treeHash
+            const readiness = changed
+              ? (this.source.readinessFor?.(tree, source.skillPath) ?? { state: 'unverified', reason: 'source-unverified', message: 'The update source does not expose a preflight validator.' } as UpdateReadiness)
+              : undefined
+            result = {
+              id: skill.id, status: changed ? 'update' : 'latest', checkedAt, latestCommit: tree.commit, latestTreeHash,
+              ...(readiness ? { readiness } : {}),
+            }
           }
         } catch (error) { throwIfAborted(signal); result = { id: skill.id, status: 'error', checkedAt, message: errorMessage(error) } }
       }
@@ -340,6 +387,7 @@ export class SkillsManager {
       case 'inspect': return this.source.inspect(request.source, request.ref, signal)
       case 'preview': return this.source.preview(request.source, request.ref, request.commit, request.skillPath, signal)
       case 'check': return this.check(request.workspaceId, request.id, signal)
+      case 'prepare-update': return this.prepareUpdate(request.id, request.expectedFingerprint, request.workspaceId, signal, request.commit)
       case 'backups': {
         const selected = await this.roots(request.workspaceId)
         const backups: Backup[] = []
@@ -364,7 +412,7 @@ export class SkillsManager {
       }
       case 'update': {
         const detail = await this.detail(request.id, request.workspaceId, signal)
-        return this.applyUpdate(detail, request.expectedFingerprint, request.commit, request.overwriteModified ?? false, request.workspaceId, signal)
+        return this.applyUpdate(detail, request.expectedFingerprint, request.commit, request.overwriteModified ?? false, request.workspaceId, signal, undefined, request.planId)
       }
       case 'remove': {
         const { skill, root } = await this.find(request.id, request.workspaceId, signal)
@@ -390,7 +438,7 @@ export class SkillsManager {
       case 'well-known-inspect': return this.wellKnownInspect(request.source, signal)
       case 'well-known-install': return this.wellKnownInstall(request.rootId, request.source, request.name, request.workspaceId, signal)
       case 'update-batch': return this.batchUpdate(request.ids, request.overwriteModified ?? false, request.workspaceId, signal)
-      case 'update-start': return this.startJob('update', [request.id], request.expectedFingerprint, request.commit, request.overwriteModified ?? false, request.workspaceId)
+      case 'update-start': return this.startJob('update', [request.id], request.expectedFingerprint, request.commit, request.overwriteModified ?? false, request.workspaceId, request.planId)
       case 'update-batch-start': return this.startJob('update-batch', request.ids, undefined, undefined, request.overwriteModified ?? false, request.workspaceId)
       case 'job-list': return this.listJobs()
       case 'job-get': return this.getJob(request.id)
@@ -408,13 +456,7 @@ export class SkillsManager {
     }
   }
 
-  private async applyUpdate(detail: SkillDetail, expectedFingerprint: string, commit: string | undefined, overwriteModified: boolean, workspaceId: string | undefined, signal: AbortSignal, progress?: (phase: UpdateProgressPhase, ratio?: number) => void): Promise<MutationResult> {
-    const skill = detail.skill
-    this.assertMutable(skill)
-    if (detail.fingerprint !== expectedFingerprint) fail('stale', 'Local skill changed after the preview. Reopen it before updating.')
-    if (!skill.source || skill.format !== 'directory') fail('untracked', 'This skill has no supported update source. Only provenance-tracked directory bundles can be updated.')
-    if (detail.locallyModified && !overwriteModified) fail('local-modified', 'Local files differ from the recorded source. Explicitly choose backup-and-replacement to update them.')
-    const previous = skill.source
+  private async downloadUpdateData(skill: LocalSkill, detail: SkillDetail, previous: Provenance, commit: string | undefined, signal: AbortSignal, progress?: (phase: UpdateProgressPhase, ratio?: number) => void): Promise<DownloadedUpdate> {
     progress?.('resolve', 0)
     if (previous.kind === 'well-known') {
       if (!previous.sourceBaseUrl || !previous.skillName || !previous.digest) fail('untracked', 'This skill has incomplete well-known provenance; remove and reinstall it before updating.')
@@ -424,24 +466,12 @@ export class SkillsManager {
       if (!latestDigest) fail('source-not-found', 'The skill source no longer lists this skill; nothing was changed.')
       if (latestDigest === previous.digest && !detail.locallyModified) fail('no-update', 'This skill is already at the latest published revision.')
       const downloaded = await this.wellKnown.download(previous.sourceBaseUrl, previous.skillName, signal, (phase, ratio) => progress?.(phase, ratio))
-      const root = await this.writableRoot(skill.rootId, workspaceId)
       const now = new Date().toISOString()
       const source: Provenance = {
         kind: 'well-known', repository: previous.repository, sourceBaseUrl: previous.sourceBaseUrl, skillName: previous.skillName,
         digest: downloaded.digest, fingerprint: bundleFingerprint(downloaded.files), ...(previous.installedAt ? { installedAt: previous.installedAt } : { installedAt: now }), updatedAt: now,
       }
-      progress?.('backup')
-      const backup = await withRootWrite(root, async store => {
-        const imported = root.source === 'user-agents' ? ownValue((await this.cliOrigins()).provenance, skill.name) : undefined
-        const current = ownValue(store.state.records, skill.entry) ?? imported
-        if (!current || current.kind !== 'well-known' || current.sourceBaseUrl !== previous.sourceBaseUrl || current.skillName !== previous.skillName || current.digest !== previous.digest) fail('stale', 'Skill provenance changed while its update was downloading.')
-        return changeEntry(store, skill.entry, skill.name, 'update', expectedFingerprint, this.config, previous, { files: downloaded.files, source }, signal, stage => {
-          if (stage === 'backup') progress?.('backup')
-          else if (stage === 'install') progress?.('install')
-        })
-      }, signal)
-      this.checks.delete(skill.id)
-      return { action: 'update', name: skill.name, rootId: root.id, path: join(root.path, skill.entry), backupId: backup.id, digest: downloaded.digest } satisfies MutationResult
+      return { files: downloaded.files, source, name: downloaded.name }
     }
     if (!previous.skillPath || !previous.treeHash) fail('untracked', 'This skill has incomplete GitHub provenance; remove and reinstall it before updating.')
     const skillPath = previous.skillPath
@@ -451,21 +481,135 @@ export class SkillsManager {
     if (newTreeHash === previous.treeHash && !detail.locallyModified) fail('no-update', 'This skill is already at the selected revision.')
     const downloaded = await this.source.download(previous.repository, previous.ref, tree.commit, skillPath, signal, (phase, ratio) => progress?.(phase, ratio))
     if (downloaded.skill.name !== skill.name) fail('source-changed', 'The upstream skill was renamed. Inspect and install it separately instead of silently replacing this entry.')
-    const root = await this.writableRoot(skill.rootId, workspaceId)
     const now = new Date().toISOString()
-    const source: Provenance = { kind: 'github', repository: downloaded.tree.repository, ref: downloaded.tree.ref, skillPath, commit: downloaded.tree.commit, treeHash: downloaded.skill.treeHash, fingerprint: bundleFingerprint(downloaded.files), installedAt: previous.installedAt ?? now, updatedAt: now }
+    const source: Provenance = {
+      kind: 'github', repository: downloaded.tree.repository, ref: downloaded.tree.ref, skillPath, commit: downloaded.tree.commit,
+      treeHash: downloaded.skill.treeHash, fingerprint: bundleFingerprint(downloaded.files), installedAt: previous.installedAt ?? now, updatedAt: now,
+      ...(downloaded.tree.source ? { treeSource: downloaded.tree.source } : {}),
+    }
+    return { files: downloaded.files, source, name: downloaded.skill.name }
+  }
+  private prunePreparedUpdates(): void {
+    const now = Date.now()
+    for (const [id, prepared] of this.preparedUpdates) if (prepared.expiresAt <= now) this.preparedUpdates.delete(id)
+    while (this.preparedUpdates.size >= PLAN_LIMIT) this.preparedUpdates.delete(this.preparedUpdates.keys().next().value!)
+  }
+  private requirePreparedUpdate(planId: string, skillId: string, expectedFingerprint: string): PreparedUpdate {
+    const prepared = this.preparedUpdates.get(planId)
+    if (!prepared || prepared.expiresAt <= Date.now()) {
+      if (prepared) this.preparedUpdates.delete(planId)
+      fail('stale-plan', 'This update plan has expired or is no longer available. Prepare the update again before confirming.')
+    }
+    if (prepared.skillId !== skillId || prepared.expectedFingerprint !== expectedFingerprint) fail('stale-plan', 'This update plan belongs to a different local state. Prepare the update again.')
+    return prepared
+  }
+  private diffFromFiles(local: Snapshot, remote: readonly BundleFile[]): { files: SkillDiffFile[]; added: number; removed: number; changed: number; unchanged: number; totalBytes: number } {
+    const localMap = new Map(local.files.map(file => [file.path, file]))
+    const remoteMap = new Map(remote.map(file => [file.path, { size: file.bytes.length, sha: gitBlobHash(file.bytes) }]))
+    const paths = [...new Set([...localMap.keys(), ...remoteMap.keys()])].sort()
+    const files: SkillDiffFile[] = paths.map(path => {
+      const current = localMap.get(path)
+      const latest = remoteMap.get(path)
+      const same = !!current && !!latest && current.sha === latest.sha
+      return {
+        path,
+        status: !current ? 'added' : !latest ? 'removed' : same ? 'unchanged' : 'changed',
+        ...(current ? { localBytes: current.size } : {}),
+        ...(latest ? { remoteBytes: latest.size } : {}),
+      }
+    })
+    return {
+      files,
+      added: files.filter(file => file.status === 'added').length,
+      removed: files.filter(file => file.status === 'removed').length,
+      changed: files.filter(file => file.status === 'changed').length,
+      unchanged: files.filter(file => file.status === 'unchanged').length,
+      totalBytes: remote.reduce((sum, file) => sum + file.bytes.length, 0),
+    }
+  }
+  private async prepareUpdate(id: string, expectedFingerprint: string, workspaceId: string | undefined, signal: AbortSignal, commit?: string): Promise<UpdatePlan> {
+    const { detail, snapshot } = await this.detailState(id, workspaceId, signal)
+    const skill = detail.skill
+    if (detail.fingerprint !== expectedFingerprint) fail('stale', 'Local skill changed after the preview. Reopen it before updating.')
+    if (!skill.source || skill.format !== 'directory' || !skill.writable) fail('untracked', 'This skill has no supported update source. Only writable provenance-tracked directory bundles can be updated.')
+    if (!snapshot) fail('untracked', 'This skill has no readable local resource inventory.')
+    const checkedAt = new Date().toISOString()
+    let update: DownloadedUpdate
+    try {
+      update = await this.downloadUpdateData(skill, detail, skill.source, commit, signal)
+    } catch (error) {
+      if (error instanceof SkillsManagerError && BLOCKED_CODES.has(error.code)) {
+        const raw = error.details.violations
+        const violations = Array.isArray(raw) ? raw as LimitViolation[] : undefined
+        const readiness: UpdateReadiness = { state: 'blocked', message: error.message, ...(violations ? { violations } : {}) }
+        return {
+          status: 'blocked', skillId: skill.id, name: skill.name, expectedFingerprint, checkedAt,
+          files: [], added: 0, removed: 0, changed: 0, unchanged: 0, totalBytes: 0,
+          locallyModified: detail.locallyModified, readiness, message: error.message,
+        }
+      }
+      throw error
+    }
+    const diff = this.diffFromFiles(snapshot, update.files)
+    const planId = randomUUID()
+    const expiresAt = Date.now() + PLAN_TTL_MS
+    this.prunePreparedUpdates()
+    this.preparedUpdates.set(planId, {
+      planId, skillId: skill.id, expectedFingerprint, files: update.files, source: update.source, name: update.name, expiresAt,
+    })
+    return {
+      planId, status: 'ready', skillId: skill.id, name: skill.name, expectedFingerprint, checkedAt,
+      expiresAt: new Date(expiresAt).toISOString(),
+      ...(update.source.commit ? { commit: update.source.commit } : {}),
+      ...(update.source.digest ? { digest: update.source.digest } : {}),
+      ...diff,
+      locallyModified: detail.locallyModified,
+      readiness: { state: 'ready' },
+    }
+  }
+  private sameUpdateOrigin(current: Provenance | undefined, previous: Provenance): boolean {
+    if (!current || current.kind !== previous.kind || current.repository !== previous.repository) return false
+    if (previous.kind === 'well-known') return current.sourceBaseUrl === previous.sourceBaseUrl && current.skillName === previous.skillName && current.digest === previous.digest
+    return current.ref === previous.ref && current.skillPath === previous.skillPath && current.treeHash === previous.treeHash
+  }
+  private async applyUpdate(detail: SkillDetail, expectedFingerprint: string, commit: string | undefined, overwriteModified: boolean, workspaceId: string | undefined, signal: AbortSignal, progress?: (phase: UpdateProgressPhase, ratio?: number) => void, planId?: string): Promise<MutationResult> {
+    const skill = detail.skill
+    this.assertMutable(skill)
+    if (detail.fingerprint !== expectedFingerprint) fail('stale', 'Local skill changed after the preview. Reopen it before updating.')
+    if (!skill.source || skill.format !== 'directory') fail('untracked', 'This skill has no supported update source. Only provenance-tracked directory bundles can be updated.')
+    if (detail.locallyModified && !overwriteModified) fail('local-modified', 'Local files differ from the recorded source. Explicitly choose backup-and-replacement to update them.')
+    const previous = skill.source
+    let prepared: PreparedUpdate
+    if (planId) {
+      prepared = this.requirePreparedUpdate(planId, skill.id, expectedFingerprint)
+      if (commit && prepared.source.kind === 'github' && prepared.source.commit !== commit) fail('stale-plan', 'This update plan targets a different revision. Prepare the update again.')
+      progress?.('resolve', 1)
+      progress?.('download', 1)
+      progress?.('verify', 1)
+    } else {
+      const downloaded = await this.downloadUpdateData(skill, detail, previous, commit, signal, progress)
+      prepared = { planId: '', skillId: skill.id, expectedFingerprint, files: downloaded.files, source: downloaded.source, name: downloaded.name, expiresAt: 0 }
+    }
+    if (prepared.name !== skill.name) fail('source-changed', 'The upstream skill was renamed. Inspect and install it separately instead of silently replacing this entry.')
+    const root = await this.writableRoot(skill.rootId, workspaceId)
+    const source: Provenance = { ...prepared.source, updatedAt: new Date().toISOString() }
     progress?.('backup')
     const backup = await withRootWrite(root, async store => {
       const imported = root.source === 'user-agents' ? ownValue((await this.cliOrigins()).provenance, skill.name) : undefined
       const current = ownValue(store.state.records, skill.entry) ?? imported
-      if (!current || current.kind === 'well-known' || current.repository !== previous.repository || current.ref !== previous.ref || current.skillPath !== skillPath || current.treeHash !== previous.treeHash) fail('stale', 'Skill provenance changed while its update was downloading.')
-      return changeEntry(store, skill.entry, skill.name, 'update', expectedFingerprint, this.config, previous, { files: downloaded.files, source }, signal, stage => {
+      if (!this.sameUpdateOrigin(current, previous)) fail('stale', 'Skill provenance changed while its update was downloading.')
+      return changeEntry(store, skill.entry, skill.name, 'update', expectedFingerprint, this.config, previous, { files: prepared.files, source }, signal, stage => {
         if (stage === 'backup') progress?.('backup')
         else if (stage === 'install') progress?.('install')
       })
     }, signal)
-    this.rememberLatest(skill.id, source, skill.name)
-    return { action: 'update', name: skill.name, rootId: root.id, path: join(root.path, skill.entry), backupId: backup.id, ...(source.commit ? { commit: source.commit } : {}) } satisfies MutationResult
+    if (planId) this.preparedUpdates.delete(planId)
+    if (source.kind === 'github') this.rememberLatest(skill.id, source, skill.name)
+    else this.checks.delete(skill.id)
+    return {
+      action: 'update', name: skill.name, rootId: root.id, path: join(root.path, skill.entry), backupId: backup.id,
+      ...(source.commit ? { commit: source.commit } : {}), ...(source.digest ? { digest: source.digest } : {}),
+    } satisfies MutationResult
   }
 
   private rememberLatest(id: string, source: Provenance, name: string): void {
@@ -492,14 +636,26 @@ export class SkillsManager {
       } catch (error) {
         if (hasCode(error, 'recovery-required')) throw error
         if (hasCode(error, 'no-update')) { items.push({ id, name: skill.name, status: 'skipped', message: errorMessage(error) }); continue }
+        if (error instanceof SkillsManagerError && BLOCKED_CODES.has(error.code)) { items.push({ id, name: skill.name, status: 'blocked', message: errorMessage(error) }); continue }
         items.push({ id, name: skill.name, status: 'failed', message: errorMessage(error) })
       }
     }
-    return { items, updated: items.filter(item => item.status === 'updated').length, skipped: items.filter(item => item.status === 'skipped').length, failed: items.filter(item => item.status === 'failed').length }
+    return {
+      items,
+      updated: items.filter(item => item.status === 'updated').length,
+      skipped: items.filter(item => item.status === 'skipped').length,
+      failed: items.filter(item => item.status === 'failed').length,
+      blocked: items.filter(item => item.status === 'blocked').length,
+    }
   }
 
-  private startJob(kind: JobKind, ids: string[], expectedFingerprint: string | undefined, commit: string | undefined, overwriteModified: boolean, workspaceId: string | undefined): StartJobResult {
+  private startJob(kind: JobKind, ids: string[], expectedFingerprint: string | undefined, commit: string | undefined, overwriteModified: boolean, workspaceId: string | undefined, planId?: string): StartJobResult {
     if (this.activeJobId !== undefined) fail('busy', 'Another skill update job is still running. Wait for it to finish or stop its remaining skills first.')
+    if (planId) {
+      if (ids.length !== 1 || !expectedFingerprint) fail('invalid-source', 'A prepared update plan requires one skill and its expected local fingerprint.')
+      const prepared = this.requirePreparedUpdate(planId, ids[0]!, expectedFingerprint)
+      if (commit && prepared.source.kind === 'github' && prepared.source.commit !== commit) fail('stale-plan', 'This update plan targets a different revision. Prepare the update again.')
+    }
     this.pruneJobs()
     const now = new Date().toISOString()
     const job: UpdateJob = {
@@ -514,13 +670,14 @@ export class SkillsManager {
       finished: 0,
       succeeded: 0,
       failed: 0,
+      blocked: 0,
       skipped: 0,
       cancelled: 0,
       progress: 0,
     }
     this.jobs.set(job.id, job)
     this.activeJobId = job.id
-    const task = this.runJob(job, expectedFingerprint, commit, overwriteModified).catch(() => {})
+    const task = this.runJob(job, expectedFingerprint, commit, overwriteModified, planId).catch(() => {})
     this.jobTasks.add(task)
     void task.finally(() => { this.jobTasks.delete(task) })
     return { jobId: job.id }
@@ -532,7 +689,7 @@ export class SkillsManager {
     try { entry = decodeURIComponent(entry) } catch { /* keep the raw identifier */ }
     return { id, rootId, entry, name: entry, status: 'pending', progress: 0 }
   }
-  private async runJob(job: UpdateJob, expectedFingerprint: string | undefined, commit: string | undefined, overwriteModified: boolean): Promise<void> {
+  private async runJob(job: UpdateJob, expectedFingerprint: string | undefined, commit: string | undefined, overwriteModified: boolean, planId?: string): Promise<void> {
     try {
       for (const item of job.items) {
         if (this.lifetime.signal.aborted) {
@@ -560,7 +717,7 @@ export class SkillsManager {
             continue
           }
           this.mutationEpoch++
-          const result = await this.applyUpdate(detail, expected, commit, overwriteModified, job.workspaceId, itemSignal, (phase, ratio) => this.jobItemProgress(job, item, phase, ratio))
+          const result = await this.applyUpdate(detail, expected, commit, overwriteModified, job.workspaceId, itemSignal, (phase, ratio) => this.jobItemProgress(job, item, phase, ratio), planId)
           this.settleJobItem(job, item, 'updated', { progress: 100, ...(result.backupId ? { backupId: result.backupId } : {}), ...(result.commit ? { commit: result.commit } : {}) })
         } catch (error) {
           if (hasCode(error, 'recovery-required')) {
@@ -572,11 +729,12 @@ export class SkillsManager {
           }
           if (hasCode(error, 'cancelled')) this.settleJobItem(job, item, 'cancelled', { message: errorMessage(error) })
           else if (hasCode(error, 'no-update')) this.settleJobItem(job, item, 'skipped', { message: errorMessage(error) })
+          else if (error instanceof SkillsManagerError && BLOCKED_CODES.has(error.code)) this.settleJobItem(job, item, 'blocked', { error: errorMessage(error), message: errorMessage(error) })
           else this.settleJobItem(job, item, 'failed', { error: errorMessage(error) })
         }
       }
     } finally {
-      job.status = job.cancelled > 0 ? 'cancelled' : job.failed > 0 ? 'failed' : 'completed'
+      job.status = job.cancelled > 0 ? 'cancelled' : job.failed > 0 ? 'failed' : job.blocked > 0 ? 'blocked' : 'completed'
       job.finishedAt = new Date().toISOString()
       this.activeJobId = undefined
       this.recomputeJob(job)
@@ -595,6 +753,7 @@ export class SkillsManager {
     job.finished += 1
     if (status === 'updated') job.succeeded += 1
     else if (status === 'failed') job.failed += 1
+    else if (status === 'blocked') job.blocked += 1
     else if (status === 'skipped') job.skipped += 1
     else if (status === 'cancelled') job.cancelled += 1
     this.recomputeJob(job)
@@ -636,41 +795,25 @@ export class SkillsManager {
     }
   }
   private async diffSkill(id: string, workspaceId: string | undefined, signal: AbortSignal): Promise<SkillDiff> {
-    const { skill, root } = await this.find(id, workspaceId, signal)
+    const { detail, snapshot } = await this.detailState(id, workspaceId, signal)
+    const skill = detail.skill
     if (!skill.source || skill.format !== 'directory') fail('untracked', 'Only provenance-tracked directory bundles can be compared.')
-    const local = await snapshotPath(join(root.path, skill.entry), this.config, signal)
-    const source = skill.source
-    let remote: BundleFile[]
-    if (source.kind === 'well-known') {
-      if (!source.sourceBaseUrl || !source.skillName) fail('untracked', 'This skill has incomplete well-known provenance.')
-      this.wellKnown.clear()
-      remote = (await this.wellKnown.download(source.sourceBaseUrl, source.skillName, signal)).files
-    } else {
-      if (!source.skillPath) fail('untracked', 'This skill has incomplete GitHub provenance.')
-      const tree = await this.source.tree(source.repository, source.ref, signal)
-      remote = (await this.source.download(source.repository, source.ref, tree.commit, source.skillPath, signal)).files
+    let plan: UpdatePlan
+    try {
+      plan = await this.prepareUpdate(id, detail.fingerprint, workspaceId, signal)
+    } catch (error) {
+      if (!hasCode(error, 'no-update') || !snapshot) throw error
+      const files: SkillDiffFile[] = snapshot.files.map(file => ({ path: file.path, status: 'unchanged' as const, localBytes: file.size, remoteBytes: file.size }))
+      return { id: skill.id, name: skill.name, files, added: 0, removed: 0, changed: 0, unchanged: files.length, totalBytes: snapshot.totalBytes }
     }
-    const localMap = new Map(local.files.map(file => [file.path, file]))
-    const remoteMap = new Map(remote.map(file => [file.path, file]))
-    const paths = [...new Set([...localMap.keys(), ...remoteMap.keys()])].sort()
-    const files: SkillDiffFile[] = paths.map(path => {
-      const current = localMap.get(path)
-      const latest = remoteMap.get(path)
-      const same = current && latest && current.bytes.length === latest.bytes.length && Buffer.compare(Buffer.from(current.bytes), Buffer.from(latest.bytes)) === 0
-      return {
-        path,
-        status: !current ? 'added' : !latest ? 'removed' : same ? 'unchanged' : 'changed',
-        ...(current ? { localBytes: current.bytes.length } : {}),
-        ...(latest ? { remoteBytes: latest.bytes.length } : {}),
-      }
-    })
+    if (plan.status !== 'ready') {
+      const readiness = plan.readiness
+      const violations = readiness.state === 'blocked' && readiness.violations ? readiness.violations : []
+      throw new SkillsManagerError('limit', plan.message ?? 'The update cannot be prepared with the current limits.', { violations })
+    }
     return {
-      id: skill.id, name: skill.name, files,
-      added: files.filter(file => file.status === 'added').length,
-      removed: files.filter(file => file.status === 'removed').length,
-      changed: files.filter(file => file.status === 'changed').length,
-      unchanged: files.filter(file => file.status === 'unchanged').length,
-      totalBytes: remote.reduce((sum, file) => sum + file.bytes.length, 0),
+      id: skill.id, name: skill.name, files: plan.files,
+      added: plan.added, removed: plan.removed, changed: plan.changed, unchanged: plan.unchanged, totalBytes: plan.totalBytes,
     }
   }
 
@@ -689,7 +832,8 @@ export class SkillsManager {
     }
     if (await pathExists(join(targetRoot.path, desired))) fail('already-exists', 'An entry with that name already exists in the target location.')
     const snapshot = await snapshotPath(join(root.path, skill.entry), this.config, signal)
-    await withRootWrite(targetRoot, store => installEntry(store, desired, snapshot.files, skill.source, signal), signal)
+    const files = await materializeSnapshot(join(root.path, skill.entry), snapshot, signal)
+    await withRootWrite(targetRoot, store => installEntry(store, desired, files, skill.source, signal), signal)
     let backup
     try {
       backup = await withRootWrite(root, store => changeEntry(store, skill.entry, skill.name, 'remove', detail.fingerprint, this.config, skill.source, undefined, signal), signal)
@@ -756,8 +900,9 @@ export class SkillsManager {
     const content = join(from.path, STATE_DIR, 'backups', backup.id, 'content')
     await assertNoSymlinkPath(content)
     const snapshot = await snapshotPath(content, this.config, signal)
+    const files = await materializeSnapshot(content, snapshot, signal)
     const desired = safeEntry(entry ?? backup.entry)
-    await withRootWrite(to, store => installEntry(store, desired, snapshot.files, backup.source, signal), signal)
+    await withRootWrite(to, store => installEntry(store, desired, files, backup.source, signal), signal)
     this.checks.delete(entryId(to.id, desired))
     let warning: string | undefined
     if (from.writable) {

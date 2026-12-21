@@ -98,7 +98,7 @@ export function SkillCard({ skill, root, t, disabled, jobActive, onOpen }: Skill
         {skill.source?.commit && skill.source.commit !== 'unknown' && <span className="skm-identity">{skill.source.commit.slice(0, 8)}</span>}
       </span>
     </button>
-    {skill.check?.status === 'error' && <p className="skm-card-error skm-card-error-outside" role="status">{skill.check.message}</p>}
+    {(skill.check?.status === 'error' || skill.check?.readiness?.state === 'blocked') && <p className="skm-card-error skm-card-error-outside" role="status">{skill.check?.readiness?.state === 'blocked' ? skill.check.readiness.message : skill.check?.message}</p>}
     <div className="skm-card-foot">
       <div className="skm-card-actions">
         <button type="button" className="skm-link-button" aria-label={`${t('viewDetails')} ${skill.name}`} disabled={disabled} onClick={() => open('detail')}>{t('viewDetails')}</button>

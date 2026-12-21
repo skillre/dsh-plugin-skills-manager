@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { ManagerConfig } from './config.js';
-import type { RemotePreview, RepositoryInfo, RepositorySkill, SearchResults } from './types.js';
+import type { RemotePreview, RepositoryInfo, RepositorySkill, SearchResults, UpdateReadiness } from './types.js';
 import type { BundleFile } from './fs-store.js';
 export declare function parseRepository(source: string): string;
 export declare function parseRef(ref?: string): string;
@@ -41,6 +41,7 @@ export declare class GitHubSource {
     private githubToken;
     private failRateLimit;
     private bytes;
+    private streamRepository;
     private json;
     private static fallbackAllowed;
     private rememberRef;
@@ -59,6 +60,7 @@ export declare class GitHubSource {
     private folderHash;
     folderHashFor(tree: RepositoryTree, skillPath: string): string;
     private selectedFiles;
+    readinessFor(tree: RepositoryTree, skillPath: string): UpdateReadiness;
     private file;
     private downloadArchive;
     inspect(source: string, ref: string | undefined, signal: AbortSignal): Promise<RepositoryInfo>;

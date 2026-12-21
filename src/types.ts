@@ -1,3 +1,5 @@
+import type { LimitViolation } from './limits.js'
+
 export const ENDPOINT = 'skillre-skills-manager/execute'
 export const PANEL_ID = 'skillre-skills-manager'
 export const LOCALE_NAMESPACE = 'skillreSkillsManager'
@@ -24,9 +26,14 @@ export interface Provenance {
   installedAt?: string
   updatedAt?: string
   imported?: boolean
+  treeSource?: 'api' | 'archive'
 }
 export interface SkillOrigin { sourceType: string; label: string; url?: string }
 export type CheckStatus = 'update' | 'latest' | 'untracked' | 'protected' | 'error'
+export type UpdateReadiness =
+  | { state: 'ready' }
+  | { state: 'blocked'; message: string; violations?: LimitViolation[] }
+  | { state: 'unverified'; reason: 'well-known-archive' | 'source-unverified'; message?: string }
 export interface UpdateCheck {
   id: string
   status: CheckStatus
@@ -35,6 +42,7 @@ export interface UpdateCheck {
   latestTreeHash?: string
   latestDigest?: string
   message?: string
+  readiness?: UpdateReadiness
 }
 export interface LocalSkill {
   id: string
@@ -116,8 +124,28 @@ export interface Backup {
 }
 export interface SkillDiffFile { path: string; status: 'added' | 'removed' | 'changed' | 'unchanged'; localBytes?: number; remoteBytes?: number }
 export interface SkillDiff { id: string; name: string; files: SkillDiffFile[]; added: number; removed: number; changed: number; unchanged: number; totalBytes: number }
-export interface BatchUpdateItem { id: string; name: string; status: 'updated' | 'skipped' | 'failed'; backupId?: string; message?: string }
-export interface BatchUpdateResult { items: BatchUpdateItem[]; updated: number; skipped: number; failed: number }
+export interface UpdatePlan {
+  planId?: string
+  status: 'ready' | 'blocked'
+  skillId: string
+  name: string
+  expectedFingerprint: string
+  checkedAt: string
+  expiresAt?: string
+  commit?: string
+  digest?: string
+  files: SkillDiffFile[]
+  added: number
+  removed: number
+  changed: number
+  unchanged: number
+  totalBytes: number
+  locallyModified?: boolean | null
+  readiness: UpdateReadiness
+  message?: string
+}
+export interface BatchUpdateItem { id: string; name: string; status: 'updated' | 'skipped' | 'failed' | 'blocked'; backupId?: string; message?: string }
+export interface BatchUpdateResult { items: BatchUpdateItem[]; updated: number; skipped: number; failed: number; blocked: number }
 export interface PurgeResult { removed: number; freedBytes: number }
 export interface WellKnownSkillEntry { name: string; description?: string; type: string; digest: string }
 export interface WellKnownInspect { baseUrl: string; label: string; skills: WellKnownSkillEntry[]; warnings: string[] }
@@ -132,8 +160,8 @@ export interface MutationResult {
   warning?: string
 }
 export type JobKind = 'update' | 'update-batch'
-export type JobStatus = 'running' | 'completed' | 'failed' | 'cancelled'
-export type JobItemStatus = 'pending' | 'running' | 'updated' | 'failed' | 'skipped' | 'cancelled'
+export type JobStatus = 'running' | 'completed' | 'failed' | 'blocked' | 'cancelled'
+export type JobItemStatus = 'pending' | 'running' | 'updated' | 'failed' | 'blocked' | 'skipped' | 'cancelled'
 export type JobPhase = 'queued' | 'resolve' | 'download' | 'verify' | 'backup' | 'install' | 'done'
 export type UpdateProgressPhase = 'resolve' | 'download' | 'verify' | 'backup' | 'install'
 export interface UpdateJobItem {
@@ -165,6 +193,7 @@ export interface UpdateJob {
   finished: number
   succeeded: number
   failed: number
+  blocked: number
   skipped: number
   cancelled: number
   progress: number
@@ -178,10 +207,11 @@ export type ManagerRequest = RequestBase & (
   | { action: 'inspect'; source: string; ref?: string }
   | { action: 'preview'; source: string; ref?: string; commit: string; skillPath: string }
   | { action: 'check'; id?: string }
+  | { action: 'prepare-update'; id: string; expectedFingerprint: string; commit?: string }
   | { action: 'install'; rootId: string; source: string; ref?: string; commit: string; skillPath: string; entry?: string }
-  | { action: 'update'; id: string; expectedFingerprint: string; commit?: string; overwriteModified?: boolean }
+  | { action: 'update'; id: string; expectedFingerprint: string; commit?: string; planId?: string; overwriteModified?: boolean }
   | { action: 'update-batch'; ids: string[]; overwriteModified?: boolean }
-  | { action: 'update-start'; id: string; expectedFingerprint: string; commit?: string; overwriteModified?: boolean }
+  | { action: 'update-start'; id: string; expectedFingerprint: string; commit?: string; planId?: string; overwriteModified?: boolean }
   | { action: 'update-batch-start'; ids: string[]; overwriteModified?: boolean }
   | { action: 'job-list' }
   | { action: 'job-get'; id: string }
@@ -198,6 +228,6 @@ export type ManagerRequest = RequestBase & (
   | { action: 'well-known-inspect'; source: string }
   | { action: 'well-known-install'; rootId: string; source: string; name: string }
 )
-export type ManagerValue = Catalog | SkillDetail | SkillDiff | SearchResults | RepositoryInfo | RemotePreview | UpdateCheck[] | BatchUpdateResult | PurgeResult | WellKnownInspect | Backup[] | MutationResult | UpdateJob | UpdateJob[] | StartJobResult
+export type ManagerValue = Catalog | SkillDetail | SkillDiff | UpdatePlan | SearchResults | RepositoryInfo | RemotePreview | UpdateCheck[] | BatchUpdateResult | PurgeResult | WellKnownInspect | Backup[] | MutationResult | UpdateJob | UpdateJob[] | StartJobResult
 export type RpcResult<T> = { ok: true; value: T } | { ok: false; error: { code: string; message: string; details: object } }
 export const MUTATING_ACTIONS = new Set<ManagerRequest['action']>(['install', 'install-local', 'well-known-install', 'update', 'update-batch', 'update-start', 'update-batch-start', 'remove', 'restore', 'restore-to', 'move', 'purge-backup', 'purge-backups'])

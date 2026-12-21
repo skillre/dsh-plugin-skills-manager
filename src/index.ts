@@ -50,7 +50,7 @@ export function apply(ctx: Context, rawConfig: Partial<ManagerConfig> = {}): voi
     parameters: {
       type: 'object', additionalProperties: false, required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['list', 'detail', 'search', 'inspect', 'preview', 'check', 'diff', 'install', 'install-local', 'well-known-inspect', 'well-known-install', 'update', 'update-batch', 'update-start', 'update-batch-start', 'job-list', 'job-get', 'job-cancel', 'remove', 'backups', 'purge-backup', 'purge-backups', 'restore', 'restore-to', 'move'] },
+        action: { type: 'string', enum: ['list', 'detail', 'search', 'inspect', 'preview', 'check', 'diff', 'prepare-update', 'install', 'install-local', 'well-known-inspect', 'well-known-install', 'update', 'update-batch', 'update-start', 'update-batch-start', 'job-list', 'job-get', 'job-cancel', 'remove', 'backups', 'purge-backup', 'purge-backups', 'restore', 'restore-to', 'move'] },
         workspaceId: { type: 'string', description: 'Optional registered workspace ID from list; omission selects global skill roots.' },
         id: { type: 'string', description: 'Exact skill ID from list; required by detail, update and remove. Optional for a single-skill check.' },
         query: { type: 'string', description: 'Search keyword, required by search; 1–200 characters.' },
@@ -68,7 +68,8 @@ export function apply(ctx: Context, rawConfig: Partial<ManagerConfig> = {}): voi
         commit: { type: 'string', description: '40-character commit from inspect/check; required by preview and install. Optional update revision, otherwise latest.' },
         skillPath: { type: 'string', description: 'Exact repository SKILL.md path from inspect, required by preview and install.' },
         rootId: { type: 'string', description: 'Writable installation root ID from list; required by install and restore.' },
-        expectedFingerprint: { type: 'string', description: '64-character current fingerprint from detail; required by update and remove.' },
+        expectedFingerprint: { type: 'string', description: '64-character current fingerprint from detail; required by prepare-update, update and remove.' },
+        planId: { type: 'string', description: 'Optional update-start plan ID returned by prepare-update. Binds the confirmed update to the already validated files and local fingerprint.' },
         overwriteModified: { type: 'boolean', description: 'Update only: explicitly request backup-and-replacement of locally modified files; defaults to false and still requires user approval.' },
         backupId: { type: 'string', description: 'Backup UUID from backups; required by restore.' },
       },

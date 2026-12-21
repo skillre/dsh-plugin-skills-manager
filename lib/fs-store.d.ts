@@ -6,8 +6,14 @@ export interface BundleFile {
     bytes: Uint8Array;
     executable: boolean;
 }
+export interface SnapshotFile {
+    path: string;
+    size: number;
+    executable: boolean;
+    sha: string;
+}
 export interface Snapshot {
-    files: BundleFile[];
+    files: SnapshotFile[];
     fingerprint: string;
     gitTreeHash: string;
     totalBytes: number;
@@ -23,11 +29,19 @@ export declare function assertInside(parent: string, target: string): void;
 export declare function pathExists(path: string): Promise<boolean>;
 export declare function assertNoSymlinkPath(path: string): Promise<void>;
 export declare function readBytes(path: string, limit: number, signal?: AbortSignal): Promise<Uint8Array>;
+export declare function readPrefix(path: string, limit: number, signal?: AbortSignal): Promise<Uint8Array>;
 export declare function gitBlobHash(bytes: Uint8Array): string;
 export declare function bundleFingerprint(files: readonly BundleFile[]): string;
+export declare function manifestFingerprint(files: readonly Pick<SnapshotFile, 'path' | 'executable' | 'sha'>[]): string;
 export declare function gitTreeHash(files: readonly BundleFile[]): string;
+export declare function gitTreeHashFromEntries(entries: readonly {
+    path: string;
+    sha: string;
+    mode: string;
+}[]): string;
 export declare function snapshotPath(path: string, config: ManagerConfig, signal?: AbortSignal): Promise<Snapshot>;
 export declare function fileSummary(snapshot: Pick<Snapshot, 'files'>): SkillFile[];
+export declare function materializeSnapshot(rootPath: string, snapshot: Snapshot, signal?: AbortSignal): Promise<BundleFile[]>;
 export declare function ownValue<T>(record: Record<string, T>, key: string): T | undefined;
 export declare function publishNoReplace(source: string, target: string): Promise<void>;
 export declare function readState(root: SkillRoot): Promise<StoreState>;

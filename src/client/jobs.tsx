@@ -3,15 +3,15 @@ import type { SkillRoot, UpdateJob, UpdateJobItem } from '../types.js'
 import type { Translate } from './messages.js'
 import { Empty, Icon, ProgressBar, rootLabel, time } from './components.js'
 
-const jobStatusKey: Record<UpdateJob['status'], string> = { running: 'jobStatusRunning', completed: 'jobStatusCompleted', failed: 'jobStatusFailed', cancelled: 'jobStatusCancelled' }
-const itemStatusKey: Record<UpdateJobItem['status'], string> = { pending: 'jobItemPending', running: 'jobItemRunning', updated: 'jobItemUpdated', failed: 'jobItemFailed', skipped: 'jobItemSkipped', cancelled: 'jobItemCancelled' }
+const jobStatusKey: Record<UpdateJob['status'], string> = { running: 'jobStatusRunning', completed: 'jobStatusCompleted', failed: 'jobStatusFailed', blocked: 'jobStatusBlocked', cancelled: 'jobStatusCancelled' }
+const itemStatusKey: Record<UpdateJobItem['status'], string> = { pending: 'jobItemPending', running: 'jobItemRunning', updated: 'jobItemUpdated', failed: 'jobItemFailed', blocked: 'jobItemBlocked', skipped: 'jobItemSkipped', cancelled: 'jobItemCancelled' }
 const phaseKey: Record<string, string> = { queued: 'phaseQueued', resolve: 'phaseResolve', download: 'phaseDownload', verify: 'phaseVerify', backup: 'phaseBackup', install: 'phaseInstall', done: 'phaseDone' }
 
 function itemTone(status: UpdateJobItem['status']): string {
-  return status === 'updated' ? ' skm-badge-success' : status === 'failed' ? ' skm-badge-error' : status === 'running' ? ' skm-badge-update' : ''
+  return status === 'updated' ? ' skm-badge-success' : status === 'failed' ? ' skm-badge-error' : status === 'running' || status === 'blocked' ? ' skm-badge-update' : ''
 }
 function jobTone(status: UpdateJob['status']): string {
-  return status === 'running' ? ' skm-badge-update' : status === 'completed' ? ' skm-badge-success' : status === 'failed' ? ' skm-badge-error' : ''
+  return status === 'running' || status === 'blocked' ? ' skm-badge-update' : status === 'completed' ? ' skm-badge-success' : status === 'failed' ? ' skm-badge-error' : ''
 }
 
 export interface JobsPanelProps {
@@ -37,7 +37,7 @@ export function JobsPanel({ jobs, roots, t, locale, onCancel, onRetry, onOpenSki
         </div>
         <ProgressBar value={job.progress} label={t('jobProgress', { percent: job.progress })}/>
         <div className="skm-card-meta">
-          <span className="skm-meta-text">{t('jobCounts', { updated: job.succeeded, failed: job.failed, skipped: job.skipped, cancelled: job.cancelled })}</span>
+          <span className="skm-meta-text">{t('jobCounts', { updated: job.succeeded, failed: job.failed, blocked: job.blocked, skipped: job.skipped, cancelled: job.cancelled })}</span>
           {job.startedAt && <span className="skm-meta-text">{t('jobStartedAt', { time: time(job.startedAt, locale) })}</span>}
           {job.finishedAt && <span className="skm-meta-text">{t('jobFinishedAt', { time: time(job.finishedAt, locale) })}</span>}
         </div>

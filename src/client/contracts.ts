@@ -23,7 +23,8 @@ export interface ClientContext extends Omit<Context, 'connection'> {
   connection: { rpc: { call(channel: string, endpoint: string, payload: unknown, signal?: AbortSignal): Promise<RpcResult<unknown>> } }
 }
 export class ActionError extends Error {
-  constructor(readonly code: string, message: string) { super(message); this.name = 'ActionError' }
+  readonly details: Record<string, unknown>
+  constructor(readonly code: string, message: string, details: Record<string, unknown> = {}) { super(message); this.name = 'ActionError'; this.details = details }
 }
 export interface ClientApi { call<T>(request: ManagerRequest, signal?: AbortSignal): Promise<T> }
 export function createApi(ctx: ClientContext, lifetime: AbortSignal): ClientApi {
@@ -31,7 +32,7 @@ export function createApi(ctx: ClientContext, lifetime: AbortSignal): ClientApi 
     async call<T>(request: ManagerRequest, signal?: AbortSignal): Promise<T> {
       const result = await ctx.connection.rpc.call('/api', ENDPOINT, request, AbortSignal.any([lifetime, ...(signal ? [signal] : [])]))
       if (!result || typeof result !== 'object' || !('ok' in result)) throw new ActionError('invalid-response', 'The Host returned an invalid skill-manager response.')
-      if (!result.ok) throw new ActionError(result.error.code, result.error.message)
+      if (!result.ok) throw new ActionError(result.error.code, result.error.message, result.error.details as Record<string, unknown>)
       return result.value as T
     },
   }

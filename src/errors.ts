@@ -1,10 +1,12 @@
 export class SkillsManagerError extends Error {
-  constructor(public readonly code: string, message: string) {
+  readonly details: Record<string, unknown>
+  constructor(public readonly code: string, message: string, details: Record<string, unknown> = {}) {
     super(message)
     this.name = 'SkillsManagerError'
+    this.details = details
   }
 }
-export function fail(code: string, message: string): never { throw new SkillsManagerError(code, message) }
+export function fail(code: string, message: string, details?: Record<string, unknown>): never { throw new SkillsManagerError(code, message, details) }
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }

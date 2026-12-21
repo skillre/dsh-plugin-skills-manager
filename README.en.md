@@ -138,10 +138,12 @@ Use the user's own Cordis override layer, not edits to the installed package:
     requestTimeoutMs: 15000
     operationTimeoutMs: 300000
     maxSkills: 500
-    maxFileBytes: 2097152
+    maxFileBytes: 10485760
     maxBundleBytes: 104857600
     maxBundleFiles: 20000
     maxRepositoryEntries: 30000
+    maxRepositoryArchiveBytes: 268435456
+    maxRepositoryExpandedBytes: 536870912
     checkConcurrency: 3
     githubTokenEnv: ''
 ```
@@ -160,10 +162,12 @@ Loader overrides replace the whole `config`, but this plugin supplies defaults f
 | `requestTimeoutMs` | `15000` | One network request deadline |
 | `operationTimeoutMs` | `300000` | One operation deadline; always recheck state after cancellation during commit |
 | `maxSkills` | `500` | Local/source directory result limit |
-| `maxFileBytes` | `2097152` | 2 MiB per file |
+| `maxFileBytes` | `10485760` | 10 MiB admission limit for one downloaded/installed file; up to 100 MiB and never above `maxBundleBytes` |
 | `maxBundleBytes` | `104857600` | 100 MiB per skill |
 | `maxBundleFiles` | `20000` | File count limit; schema maximum 50000, sized for asset-heavy skills |
 | `maxRepositoryEntries` | `30000` | Complete GitHub tree limit; truncated trees cannot establish update status |
+| `maxRepositoryArchiveBytes` | `268435456` | 256 MiB compressed repository archive limit, scoped to the whole repository instead of one skill |
+| `maxRepositoryExpandedBytes` | `536870912` | 512 MiB expanded repository archive limit, independent of skill admission limits |
 | `checkConcurrency` | `3` | Bounded network concurrency, 1–6 |
 | `githubTokenEnv` | `''` | Optional **environment variable name** (for example `GITHUB_TOKEN`). When set, its token is attached only to `api.github.com` requests to raise the hourly budget; the default empty value means no credential is ever read. A pasted token value is rejected |
 

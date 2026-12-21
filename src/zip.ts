@@ -1,5 +1,7 @@
 import { inflateRawSync } from 'node:zlib'
 import { fail, throwIfAborted } from './errors.js'
+import { formatLimitViolations, limitErrorCode, LIMIT_MAXIMA, violationDetails } from './limits.js'
+import type { LimitViolation } from './limits.js'
 import { safeRelativePath } from './fs-store.js'
 import type { BundleFile } from './fs-store.js'
 import { finalizeBundle } from './archive.js'
@@ -23,12 +25,15 @@ function crc32(bytes: Uint8Array): number {
 
 function u16(buffer: Buffer, offset: number): number { return buffer.readUInt16LE(offset) }
 function u32(buffer: Buffer, offset: number): number { return buffer.readUInt32LE(offset) }
+function limitFailure(violations: readonly LimitViolation[]): never {
+  fail(limitErrorCode(violations), formatLimitViolations(violations), violationDetails(violations))
+}
 
 /** Strict in-memory ZIP extraction: only stored/deflated regular files, CRC and size verified. */
 export function extractZipBundle(bytes: Uint8Array, limits: ArchiveLimits, signal?: AbortSignal): BundleFile[] {
   throwIfAborted(signal)
   const buffer = Buffer.from(bytes)
-  if (buffer.length > limits.maxBytes) fail('limit', 'Archive exceeds the configured size limit.')
+  if (buffer.length > limits.maxBytes) limitFailure([{ code: 'skill-bundle-too-large', scope: 'skill', actualBytes: buffer.length, limitBytes: limits.maxBytes, setting: 'maxBundleBytes', maxAllowed: LIMIT_MAXIMA.maxBundleBytes }])
   let eocd = -1
   for (let offset = buffer.length - 22; offset >= Math.max(0, buffer.length - 65557); offset--) {
     if (u32(buffer, offset) === 0x06054b50) { eocd = offset; break }
@@ -74,10 +79,10 @@ export function extractZipBundle(bytes: Uint8Array, limits: ArchiveLimits, signa
     if (previous) fail('unsafe-source', 'Archive contains duplicate or normalization-colliding resource paths.')
     seen.set(folded, { path, directory })
     if (directory) continue
-    if (files.length >= limits.maxFiles) fail('limit', 'Archive contains more files than the configured limit.')
-    if (uncompressedSize > limits.maxFileBytes) fail('limit', 'Archive entry exceeds the configured file-size limit.')
+    if (files.length >= limits.maxFiles) limitFailure([{ code: 'skill-too-many-files', scope: 'skill', path, actualCount: files.length + 1, limitCount: limits.maxFiles, setting: 'maxBundleFiles', maxAllowed: LIMIT_MAXIMA.maxBundleFiles }])
+    if (uncompressedSize > limits.maxFileBytes) limitFailure([{ code: 'skill-file-too-large', scope: 'skill', path, actualBytes: uncompressedSize, limitBytes: limits.maxFileBytes, setting: 'maxFileBytes', maxAllowed: LIMIT_MAXIMA.maxFileBytes }])
     totalBytes += uncompressedSize
-    if (totalBytes > limits.maxBytes) fail('limit', 'Archive extracts beyond the configured total-size limit.')
+    if (totalBytes > limits.maxBytes) limitFailure([{ code: 'skill-bundle-too-large', scope: 'skill', path, actualBytes: totalBytes, limitBytes: limits.maxBytes, setting: 'maxBundleBytes', maxAllowed: LIMIT_MAXIMA.maxBundleBytes }])
     if (localOffset + 30 > buffer.length || u32(buffer, localOffset) !== 0x04034b50) fail('invalid-source', 'ZIP local file header is malformed.')
     const dataStart = localOffset + 30 + u16(buffer, localOffset + 26) + u16(buffer, localOffset + 28)
     const dataEnd = dataStart + compressedSize
@@ -87,7 +92,7 @@ export function extractZipBundle(bytes: Uint8Array, limits: ArchiveLimits, signa
     try {
       content = method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed, { maxOutputLength: limits.maxFileBytes + 1 })
     } catch (error) {
-      if (error instanceof RangeError || (error as { code?: string }).code === 'ERR_BUFFER_TOO_LARGE') fail('limit', 'ZIP entry expands beyond the configured file-size limit.')
+      if (error instanceof RangeError || (error as { code?: string }).code === 'ERR_BUFFER_TOO_LARGE') limitFailure([{ code: 'skill-file-too-large', scope: 'skill', path, actualBytes: limits.maxFileBytes + 1, limitBytes: limits.maxFileBytes, setting: 'maxFileBytes', maxAllowed: LIMIT_MAXIMA.maxFileBytes }])
       fail('invalid-source', 'ZIP entry decompression failed.')
     }
     if (content.length !== uncompressedSize) fail('invalid-source', 'ZIP entry size does not match its central directory record.')

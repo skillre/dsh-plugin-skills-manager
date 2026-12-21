@@ -109,7 +109,7 @@ export function SkillsPage({ api, localeService, t }: PageProps): React.JSX.Elem
       const finished = jobs.find(job => job.status !== 'running' && job.finishedAt)
       if (finished && alive.current) {
         const title = finished.kind === 'update' ? (finished.items[0]?.name ?? t('jobs')) : t('jobBatch', { count: finished.total })
-        setNotice({ text: `${title} · ${t('jobCounts', { updated: finished.succeeded, failed: finished.failed, skipped: finished.skipped, cancelled: finished.cancelled })}`, kind: finished.failed > 0 ? 'warning' : 'success' })
+        setNotice({ text: `${title} · ${t('jobCounts', { updated: finished.succeeded, failed: finished.failed, blocked: finished.blocked, skipped: finished.skipped, cancelled: finished.cancelled })}`, kind: finished.failed > 0 || finished.blocked > 0 ? 'warning' : 'success' })
       }
     }
     wasRunning.current = running
@@ -157,7 +157,7 @@ export function SkillsPage({ api, localeService, t }: PageProps): React.JSX.Elem
     setBusy(t('checking')); setNotice(null)
     try {
       const checks = await api.call<UpdateCheck[]>({ action: 'check', ...scope }, life.current.signal)
-      if (alive.current) setNotice({ text: t('checkingDone', { updates: checks.filter(item => item.status === 'update').length, latest: checks.filter(item => item.status === 'latest').length, untracked: checks.filter(item => item.status === 'untracked').length, errors: checks.filter(item => item.status === 'error').length }), kind: checks.some(item => item.status === 'error') ? 'warning' : 'success' })
+      if (alive.current) setNotice({ text: t('checkingDone', { updates: checks.filter(item => item.status === 'update').length, latest: checks.filter(item => item.status === 'latest').length, untracked: checks.filter(item => item.status === 'untracked').length, errors: checks.filter(item => item.status === 'error' || item.readiness?.state === 'blocked').length }), kind: checks.some(item => item.status === 'error' || item.readiness?.state === 'blocked') ? 'warning' : 'success' })
       await reload()
     } catch (error) { if (alive.current && !life.current.signal.aborted) setNotice({ text: errorText(error), kind: 'error' }) }
     finally { if (alive.current) setBusy('') }

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
-import type { Backup, Catalog, LocalSkill, MutationResult, RemotePreview, RepositoryInfo, RepositorySkill, SkillDetail, SkillDiff, StartJobResult, UpdateCheck, WellKnownInspect, WellKnownSkillEntry } from '../types.js'
+import type { Backup, Catalog, LocalSkill, MutationResult, RemotePreview, RepositoryInfo, RepositorySkill, SkillDetail, SkillDiff, StartJobResult, UpdateCheck, UpdatePlan, WellKnownInspect, WellKnownSkillEntry } from '../types.js'
+import { ActionError } from './contracts.js'
 import type { ClientApi } from './contracts.js'
 import type { Translate } from './messages.js'
 import { bytes, Dialog, errorText, Icon, Loader, Notice, rootLabel, StatusBadge, Steps, time } from './components.js'
@@ -108,7 +109,9 @@ export function InstallDialog({ initialSource, preferredName, preferredSkillId, 
     try {
       const detail = await api.call<SkillDetail>({ action: 'detail', id: existing.id, ...scope(workspaceId) }, life.current.signal)
       if (detail.locallyModified) throw new Error(`${t('modified')} · ${t('modifiedBody')}`)
-      await api.call<StartJobResult>({ action: 'update-start', id: existing.id, expectedFingerprint: detail.fingerprint, commit: preview.commit, ...scope(workspaceId) }, life.current.signal)
+      const prepared = await api.call<UpdatePlan>({ action: 'prepare-update', id: existing.id, expectedFingerprint: detail.fingerprint, commit: preview.commit, ...scope(workspaceId) }, life.current.signal)
+      if (prepared.status !== 'ready' || !prepared.planId) throw new Error(prepared.message ?? t('updateBlocked'))
+      await api.call<StartJobResult>({ action: 'update-start', id: existing.id, expectedFingerprint: detail.fingerprint, commit: preview.commit, planId: prepared.planId, ...scope(workspaceId) }, life.current.signal)
       if (alive.current) props.onJobStarted?.()
     } catch (error) { const message = errorText(error); if (alive.current) setError(message); props.onError(message) }
     finally { if (alive.current) setBusy(''); props.onBusy(false) }
@@ -173,6 +176,7 @@ export function InstallDialog({ initialSource, preferredName, preferredSkillId, 
 export function SkillDialog({ skill, initialAction, onMove, ...props }: CommonProps & { skill: LocalSkill; initialAction: 'detail' | 'update' | 'remove'; onMove?: (skill: LocalSkill) => void }): React.JSX.Element {
   const { api, t, locale, workspaceId } = props
   const [detail, setDetail] = useState<SkillDetail | null>(null)
+  const [plan, setPlan] = useState<UpdatePlan | null>(null)
   const [mode, setMode] = useState<'detail' | 'update' | 'remove'>(initialAction === 'update' ? 'detail' : initialAction)
   const [busy, setBusy] = useState('loading')
   const [error, setError] = useState('')
@@ -192,7 +196,7 @@ export function SkillDialog({ skill, initialAction, onMove, ...props }: CommonPr
   }, [skill.id])
   function close(): void { life.current.abort(); props.onClose() }
   async function load(update = false): Promise<void> {
-    setBusy('loading'); setError(''); setOverwrite(false); setPermanent(false); setDiff(null); setDiffError(''); setCopied(false)
+    setBusy('loading'); setError(''); setOverwrite(false); setPermanent(false); setDiff(null); setPlan(null); setDiffError(''); setCopied(false)
     try {
       let value = await api.call<SkillDetail>({ action: 'detail', id: skill.id, ...scope(workspaceId) }, life.current.signal)
       if (update && value.skill.source && value.skill.writable) {
@@ -200,10 +204,14 @@ export function SkillDialog({ skill, initialAction, onMove, ...props }: CommonPr
         const checked = checks[0]
         if (!checked || checked.status === 'error' || checked.status === 'untracked' || checked.status === 'protected') throw new Error(checked?.message ?? t('noSource'))
         value = { ...value, skill: { ...value.skill, check: checked } }
-        if (checked.status === 'update') {
+        if (checked.status === 'update' || value.locallyModified) {
           try {
-            const comparison = await api.call<SkillDiff>({ action: 'diff', id: skill.id, ...scope(workspaceId) }, life.current.signal)
-            if (alive.current) setDiff(comparison)
+            const prepared = await api.call<UpdatePlan>({ action: 'prepare-update', id: skill.id, expectedFingerprint: value.fingerprint, ...(checked.latestCommit ? { commit: checked.latestCommit } : {}), ...scope(workspaceId) }, life.current.signal)
+            if (alive.current) {
+              setPlan(prepared)
+              if (prepared.status === 'ready') setDiff({ id: prepared.skillId, name: prepared.name, files: prepared.files, added: prepared.added, removed: prepared.removed, changed: prepared.changed, unchanged: prepared.unchanged, totalBytes: prepared.totalBytes })
+              else setDiffError(prepared.message ?? t('updateBlocked'))
+            }
           } catch (error) { if (alive.current) setDiffError(errorText(error)) }
         }
       }
@@ -231,19 +239,28 @@ export function SkillDialog({ skill, initialAction, onMove, ...props }: CommonPr
     setBusy(mode === 'update' ? 'updating' : 'removing'); setError(''); props.onBusy(true, t(mode === 'update' ? 'updating' : 'removing'))
     try {
       if (mode === 'update') {
-        await api.call<StartJobResult>({ action: 'update-start', id: skill.id, expectedFingerprint: detail.fingerprint, ...(detail.skill.check?.latestCommit ? { commit: detail.skill.check.latestCommit } : {}), ...(overwrite ? { overwriteModified: true } : {}), ...scope(workspaceId) }, life.current.signal)
+        if (!plan || plan.status !== 'ready' || !plan.planId) throw new Error(diffError || t('updateBlocked'))
+        await api.call<StartJobResult>({ action: 'update-start', id: skill.id, expectedFingerprint: detail.fingerprint, ...(detail.skill.check?.latestCommit ? { commit: detail.skill.check.latestCommit } : {}), ...(plan.planId ? { planId: plan.planId } : {}), ...(overwrite ? { overwriteModified: true } : {}), ...scope(workspaceId) }, life.current.signal)
         if (alive.current) props.onJobStarted?.()
         return
       }
       const result = await api.call<MutationResult>({ action: 'remove', id: skill.id, expectedFingerprint: detail.fingerprint, ...(permanent ? { permanent: true } : {}), ...scope(workspaceId) }, life.current.signal)
       props.onMutated(result)
-    } catch (error) { const message = errorText(error); if (alive.current) setError(message); props.onError(message) }
+    } catch (error) {
+      const message = errorText(error)
+      if (alive.current) {
+        if (error instanceof ActionError && error.code.endsWith('stale-plan')) { setPlan(null); setDiff(null) }
+        setError(message)
+      }
+      props.onError(message)
+    }
     finally { if (alive.current) setBusy(''); props.onBusy(false); props.onSettled() }
   }
   const title = mode === 'remove' ? t('removeTitle') : mode === 'update' ? t('updateTitle') : `${t('details')} · ${skill.name}`
   const canUpdate = !!detail?.skill.source && detail.skill.writable && detail.skill.format === 'directory'
+  const planReady = plan?.status === 'ready' && !!plan.planId
   return <Dialog title={title} t={t} onClose={close} alert={mode !== 'detail'} footer={<>
-    {mode !== 'detail' ? <><button type="button" className="skm-button skm-button-quiet" data-autofocus onClick={() => { if (!busy) { setMode('detail'); setOverwrite(false); setError('') } else close() }}>{t('cancel')}</button><button type="button" className={`skm-button ${mode === 'remove' ? 'skm-button-danger' : 'skm-button-primary'}`} disabled={!detail || !detail.skill.writable || !!busy || (mode === 'update' && !!props.jobActive) || (mode === 'update' && !!detail.locallyModified && !overwrite) || (mode === 'update' && detail.skill.check?.status === 'latest' && !detail.locallyModified)} onClick={() => void mutate()}><Icon name={busy ? 'refresh' : mode === 'remove' ? 'trash' : 'up'} spin={!!busy}/>{busy ? t(busy) : t(mode === 'remove' ? 'confirmRemove' : 'confirmUpdate')}</button></> : <>
+    {mode !== 'detail' ? <><button type="button" className="skm-button skm-button-quiet" data-autofocus onClick={() => { if (!busy) { setMode('detail'); setOverwrite(false); setError('') } else close() }}>{t('cancel')}</button><button type="button" className={`skm-button ${mode === 'remove' ? 'skm-button-danger' : 'skm-button-primary'}`} disabled={!detail || !detail.skill.writable || !!busy || (mode === 'update' && (!!props.jobActive || !planReady)) || (mode === 'update' && !!detail.locallyModified && !overwrite)} onClick={() => void mutate()}><Icon name={busy ? 'refresh' : mode === 'remove' ? 'trash' : 'up'} spin={!!busy}/>{busy ? t(busy) : t(mode === 'remove' ? 'confirmRemove' : 'confirmUpdate')}</button></> : <>
       <button type="button" className="skm-button skm-button-quiet" onClick={close}>{t('close')}</button>
       {detail?.skill.writable && detail.skill.format !== 'registry' && onMove && <button type="button" className="skm-button" onClick={() => onMove(detail.skill)} disabled={!!busy}><Icon name="move" size={15}/>{t('moveButton')}</button>}
       {detail?.skill.writable && <button type="button" className="skm-button skm-button-danger" onClick={() => { setMode('remove'); setError('') }} disabled={!!busy}><Icon name="trash" size={15}/>{t('remove')}</button>}
@@ -260,7 +277,7 @@ export function SkillDialog({ skill, initialAction, onMove, ...props }: CommonPr
       {mode === 'update' && detail.skill.check?.status === 'latest' && !detail.locallyModified && <Notice text={t('latest')} kind="success"/>}
       {mode === 'update' && detail.locallyModified && <><Notice text={`${t('modified')} · ${t('modifiedBody')}`} kind="warning"/><label className="skm-checkbox"><input type="checkbox" checked={overwrite} onChange={event => setOverwrite(event.target.checked)} disabled={!!busy}/><span>{t('overwrite')}</span></label></>}
       {mode === 'update' && diff && <><div className="skm-section-title">{t('diffTitle')}<span className="skm-hint">{t('diffAdded')} {diff.added} · {t('diffRemoved')} {diff.removed} · {t('diffChanged')} {diff.changed} · {t('diffUnchanged')} {diff.unchanged}</span></div>{diff.added + diff.removed + diff.changed === 0 ? <p className="skm-hint">{t('diffEmpty')}</p> : <ul className="skm-file-list">{diff.files.filter(file => file.status !== 'unchanged').slice(0, 200).map(file => <li key={file.path}><span className="skm-mono">{file.path}</span><span>{t(file.status === 'added' ? 'diffAdded' : file.status === 'removed' ? 'diffRemoved' : 'diffChanged')}</span></li>)}</ul>}</>}
-      {mode === 'update' && diffError && <p className="skm-hint">{t('diffFailed')}: {diffError}</p>}
+      {mode === 'update' && diffError && <Notice text={diffError} kind="error"/>}
       {mode === 'remove' && <label className="skm-checkbox"><input type="checkbox" checked={permanent} onChange={event => setPermanent(event.target.checked)} disabled={!!busy}/><span>{t('permanentDelete')}</span></label>}
       {mode === 'remove' && permanent && <Notice text={t('permanentWarning')} kind="warning"/>}
     </>}

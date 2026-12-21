@@ -16,6 +16,8 @@ export interface ManagerConfig {
     maxBundleBytes: number;
     maxBundleFiles: number;
     maxRepositoryEntries: number;
+    maxRepositoryArchiveBytes: number;
+    maxRepositoryExpandedBytes: number;
     checkConcurrency: number;
     /**
      * Name of an environment variable holding an optional GitHub token. Empty by
@@ -60,6 +62,12 @@ export declare const RequestSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     id: z.ZodString;
 }, z.core.$strict>, z.ZodObject<{
     workspaceId: z.ZodOptional<z.ZodString>;
+    action: z.ZodLiteral<"prepare-update">;
+    id: z.ZodString;
+    expectedFingerprint: z.ZodString;
+    commit: z.ZodOptional<z.ZodString>;
+}, z.core.$strict>, z.ZodObject<{
+    workspaceId: z.ZodOptional<z.ZodString>;
     action: z.ZodLiteral<"install">;
     rootId: z.ZodString;
     source: z.ZodString;
@@ -88,6 +96,7 @@ export declare const RequestSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     id: z.ZodString;
     expectedFingerprint: z.ZodString;
     commit: z.ZodOptional<z.ZodString>;
+    planId: z.ZodOptional<z.ZodString>;
     overwriteModified: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strict>, z.ZodObject<{
     workspaceId: z.ZodOptional<z.ZodString>;
@@ -100,6 +109,7 @@ export declare const RequestSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     id: z.ZodString;
     expectedFingerprint: z.ZodString;
     commit: z.ZodOptional<z.ZodString>;
+    planId: z.ZodOptional<z.ZodString>;
     overwriteModified: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strict>, z.ZodObject<{
     workspaceId: z.ZodOptional<z.ZodString>;

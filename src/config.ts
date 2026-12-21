@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import type { ManagerRequest } from './types.js'
+import { LIMIT_DEFAULTS, LIMIT_MAXIMA } from './limits.js'
 
 export interface ManagerConfig {
   includeDefaultRoots: boolean
@@ -19,6 +20,8 @@ export interface ManagerConfig {
   maxBundleBytes: number
   maxBundleFiles: number
   maxRepositoryEntries: number
+  maxRepositoryArchiveBytes: number
+  maxRepositoryExpandedBytes: number
   checkConcurrency: number
   /**
    * Name of an environment variable holding an optional GitHub token. Empty by
@@ -39,10 +42,12 @@ export const Config: Schema<ManagerConfig> = Schema.object({
   requestTimeoutMs: Schema.number().min(1000).max(120000).step(1).default(15000),
   operationTimeoutMs: Schema.number().min(1000).max(600000).step(1).default(300000),
   maxSkills: Schema.number().min(1).max(5000).step(1).default(500),
-  maxFileBytes: Schema.number().min(1024).max(10485760).step(1).default(2097152),
-  maxBundleBytes: Schema.number().min(1024).max(104857600).step(1).default(104857600),
-  maxBundleFiles: Schema.number().min(1).max(50000).step(1).default(20000),
-  maxRepositoryEntries: Schema.number().min(1).max(100000).step(1).default(30000),
+  maxFileBytes: Schema.number().min(1024).max(LIMIT_MAXIMA.maxFileBytes).step(1).default(LIMIT_DEFAULTS.maxFileBytes),
+  maxBundleBytes: Schema.number().min(1024).max(LIMIT_MAXIMA.maxBundleBytes).step(1).default(LIMIT_DEFAULTS.maxBundleBytes),
+  maxBundleFiles: Schema.number().min(1).max(LIMIT_MAXIMA.maxBundleFiles).step(1).default(LIMIT_DEFAULTS.maxBundleFiles),
+  maxRepositoryEntries: Schema.number().min(1).max(LIMIT_MAXIMA.maxRepositoryEntries).step(1).default(LIMIT_DEFAULTS.maxRepositoryEntries),
+  maxRepositoryArchiveBytes: Schema.number().min(1024).max(LIMIT_MAXIMA.maxRepositoryArchiveBytes).step(1).default(LIMIT_DEFAULTS.maxRepositoryArchiveBytes),
+  maxRepositoryExpandedBytes: Schema.number().min(1024).max(LIMIT_MAXIMA.maxRepositoryExpandedBytes).step(1).default(LIMIT_DEFAULTS.maxRepositoryExpandedBytes),
   checkConcurrency: Schema.number().min(1).max(6).step(1).default(3),
   githubTokenEnv: Schema.string().max(64).default(''),
 })
@@ -57,6 +62,8 @@ export function resolveConfig(raw: unknown = {}): ManagerConfig {
   if (/^(?:gh[pousr]_|github_pat_|glpat-)/i.test(config.githubTokenEnv)) {
     throw new Error('githubTokenEnv must be an environment variable name, but this value looks like a credential.')
   }
+  if (config.maxFileBytes > config.maxBundleBytes) throw new Error('maxFileBytes cannot exceed maxBundleBytes.')
+  if (config.maxRepositoryArchiveBytes > config.maxRepositoryExpandedBytes) throw new Error('maxRepositoryArchiveBytes cannot exceed maxRepositoryExpandedBytes.')
   return config
 }
 
@@ -79,13 +86,14 @@ export const RequestSchema = z.discriminatedUnion('action', [
   object({ action: z.literal('preview'), source, ref, commit, skillPath: id }),
   object({ action: z.literal('check'), id: id.optional() }),
   object({ action: z.literal('diff'), id }),
+  object({ action: z.literal('prepare-update'), id, expectedFingerprint: fingerprint, commit: commit.optional() }),
   object({ action: z.literal('install'), rootId: id, source, ref, commit, skillPath: id, entry: entry.optional() }),
   object({ action: z.literal('install-local'), rootId, path: localPath }),
   object({ action: z.literal('well-known-inspect'), source }),
   object({ action: z.literal('well-known-install'), rootId, source, name: entry }),
-  object({ action: z.literal('update'), id, expectedFingerprint: fingerprint, commit: commit.optional(), overwriteModified: z.boolean().optional() }),
+  object({ action: z.literal('update'), id, expectedFingerprint: fingerprint, commit: commit.optional(), planId: z.string().min(1).max(128).optional(), overwriteModified: z.boolean().optional() }),
   object({ action: z.literal('update-batch'), ids: z.array(id).min(1).max(2000), overwriteModified: z.boolean().optional() }),
-  object({ action: z.literal('update-start'), id, expectedFingerprint: fingerprint, commit: commit.optional(), overwriteModified: z.boolean().optional() }),
+  object({ action: z.literal('update-start'), id, expectedFingerprint: fingerprint, commit: commit.optional(), planId: z.string().min(1).max(128).optional(), overwriteModified: z.boolean().optional() }),
   object({ action: z.literal('update-batch-start'), ids: z.array(id).min(1).max(2000), overwriteModified: z.boolean().optional() }),
   object({ action: z.literal('job-list') }),
   object({ action: z.literal('job-get'), id }),

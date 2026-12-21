@@ -40,8 +40,9 @@ export function Steps({ steps, active }: { steps: string[]; active: number }): R
 }
 export function StatusBadge({ skill, t }: { skill: LocalSkill; t: Translate }): React.JSX.Element {
   const status = !skill.valid ? 'invalid' : !skill.writable ? 'protected' : skill.check?.status ?? (skill.source ? 'unchecked' : 'untracked')
+  const blocked = status === 'update' && skill.check?.readiness?.state === 'blocked'
   const labels: Record<string, string> = { invalid: 'invalid', protected: 'protected', update: 'update', latest: 'latest', error: 'checkError', untracked: 'untracked', unchecked: 'unchecked' }
-  return <span className={`skm-badge ${status === 'update' ? 'skm-badge-update' : status === 'latest' ? 'skm-badge-success' : status === 'error' || status === 'invalid' ? 'skm-badge-error' : ''}`}>{status === 'protected' && <Icon name="lock" size={10}/>} {t(labels[status] ?? 'unchecked')}</span>
+  return <span className={`skm-badge ${status === 'update' ? 'skm-badge-update' : status === 'latest' ? 'skm-badge-success' : status === 'error' || status === 'invalid' ? 'skm-badge-error' : ''}`}>{status === 'protected' && <Icon name="lock" size={10}/>} {t(blocked ? 'updateBlockedStatus' : labels[status] ?? 'unchecked')}</span>
 }
 export function ProgressBar({ value, label }: { value: number; label?: string }): React.JSX.Element {
   const percent = Math.max(0, Math.min(100, Math.round(value)))

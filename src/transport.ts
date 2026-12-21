@@ -35,8 +35,8 @@ const envelopeSchema = z.object({
 function response(rpcId: string, result: RpcResult<ManagerValue>): Response {
   return Response.json({ type: 'server-response', rpcId, result })
 }
-function rejected(rpcId: string, code: string, message: string): Response {
-  return response(rpcId, { ok: false, error: { code: `skills-manager/${code}`, message, details: {} } })
+function rejected(rpcId: string, code: string, message: string, details: Record<string, unknown> = {}): Response {
+  return response(rpcId, { ok: false, error: { code: `skills-manager/${code}`, message, details } })
 }
 function correlation(body: unknown): string {
   return body !== null && typeof body === 'object' && 'rpcId' in body && typeof body.rpcId === 'string' ? body.rpcId : 'invalid-request'
@@ -71,7 +71,8 @@ export function createExecuteRoute(manager: ExecuteTarget): ExecuteRoute {
         // Manager owns operation/Fiber lifetime and recovery-required priority.
         // Do not turn cancellation into a claim that a mutation did not commit.
         const code = error instanceof SkillsManagerError ? error.code : request.signal.aborted ? 'cancelled' : 'invalid-or-failed'
-        return rejected(message.rpcId, code, errorMessage(error).slice(0, 2000))
+        const details = error instanceof SkillsManagerError ? error.details : {}
+        return rejected(message.rpcId, code, errorMessage(error).slice(0, 2000), details)
       }
     },
   }

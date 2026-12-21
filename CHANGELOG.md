@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — update limits, archive fidelity and validated update plans
+
+- **Large remote updates are diagnosed before confirmation.** Every skill admission limit now produces a structured `LimitViolation` with the offending path, actual size/count, configured limit and remediation. The RPC error envelope forwards `details.violations`, and the update/skill cards distinguish “available” from “available but blocked by settings”.
+- **Two-stage update flow.** `prepare-update` downloads and verifies the target revision, applies the same selection/limit checks used by install, computes the file diff and returns a short-lived `UpdatePlan`. The update dialog confirms with `planId`, and `update-start` consumes that plan; expired, replayed or mismatched plans fail with `stale-plan`. Batch jobs prepare each item as they reach it and report blocked items separately from failures.
+- **Repository archive fallback is now tree-faithful.** The codeload parser streams the tarball, hashes every regular file (including files larger than `maxFileBytes`), preserves symlink mode `120000`, rejects Git submodules/unknown entries instead of dropping them, and reconstructs the exact Git tree before selecting the skill folder. Repository transport limits (`maxRepositoryArchiveBytes`, `maxRepositoryExpandedBytes`) are independent of the selected skill's `maxBundleBytes`.
+- **Existing local large files no longer block management.** Local snapshots hash files incrementally without loading every resource into memory, so `detail`, removal, preview, move and update can still operate when an externally installed skill contains a file above the admission limit. Admission limits apply only to new content entering a skill.
+- **Defaults and validation.** `maxFileBytes` now defaults to 10 MiB (maximum 100 MiB) and is validated against `maxBundleBytes`; new repository transport settings are documented and validated. Provenance records add `treeSource` (`api` or `archive`) for future audits.
+- Added regressions for oversized GitHub/well-known updates, structured RPC error details, plan replay rejection, archive fallback with a 2 MiB+ asset and symlink, a 66-file archive download beside an excluded oversized asset, and local management of an oversized existing resource.
+
 ## 0.5.1 — install reveal, card accessibility and a stricter filter check
 
 - **A reviewed repository install now refreshes the catalog before revealing the new skill.** `InstallDialog`'s success path called `onMutated()` but skipped the `onSettled()` reload that every other mutation dialog already performs, so the page switched to Installed and filtered to the installed name against a stale catalog — showing the no-matches empty state until a manual rescan. The dialog now reloads in its `finally` block like the other flows.

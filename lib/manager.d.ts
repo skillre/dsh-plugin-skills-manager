@@ -1,6 +1,7 @@
 import type { ManagerConfig } from './config.js';
-import type { Catalog, ManagerValue, WorkspaceChoice } from './types.js';
+import type { Catalog, ManagerValue, UpdateReadiness, WorkspaceChoice } from './types.js';
 import { GitHubSource } from './github.js';
+import type { RepositoryTree } from './github.js';
 import { WellKnownSource } from './well-known.js';
 export interface RegistrySkill {
     name: string;
@@ -19,7 +20,9 @@ export interface ManagerHooks {
         content: string;
     } | undefined>;
 }
-export type SourceProvider = Pick<GitHubSource, 'search' | 'inspect' | 'preview' | 'tree' | 'folderHashFor' | 'download' | 'clear'>;
+export type SourceProvider = Pick<GitHubSource, 'search' | 'inspect' | 'preview' | 'tree' | 'folderHashFor' | 'download' | 'clear'> & {
+    readinessFor?: (tree: RepositoryTree, skillPath: string) => UpdateReadiness;
+};
 export declare class SkillsManager {
     readonly config: ManagerConfig;
     private readonly hooks;
@@ -28,6 +31,7 @@ export declare class SkillsManager {
     private readonly checks;
     private readonly checkKeys;
     private readonly jobs;
+    private readonly preparedUpdates;
     private readonly jobTasks;
     private activeJobId;
     private jobSeq;
@@ -43,11 +47,18 @@ export declare class SkillsManager {
     private local;
     catalog(workspaceId: string | undefined, signal: AbortSignal): Promise<Catalog>;
     private find;
+    private detailState;
     private detail;
     private check;
     private assertMutable;
     private writableRoot;
     private run;
+    private downloadUpdateData;
+    private prunePreparedUpdates;
+    private requirePreparedUpdate;
+    private diffFromFiles;
+    private prepareUpdate;
+    private sameUpdateOrigin;
     private applyUpdate;
     private rememberLatest;
     private batchUpdate;

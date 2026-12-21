@@ -156,10 +156,12 @@ https://github.com/skillre/dsh-plugin-skills-manager
     requestTimeoutMs: 15000
     operationTimeoutMs: 300000
     maxSkills: 500
-    maxFileBytes: 2097152
+    maxFileBytes: 10485760
     maxBundleBytes: 104857600
     maxBundleFiles: 20000
     maxRepositoryEntries: 30000
+    maxRepositoryArchiveBytes: 268435456
+    maxRepositoryExpandedBytes: 536870912
     checkConcurrency: 3
     githubTokenEnv: ''
 ```
@@ -178,10 +180,12 @@ https://github.com/skillre/dsh-plugin-skills-manager
 | `requestTimeoutMs` | `15000` | 单个网络请求上限 |
 | `operationTimeoutMs` | `300000` | 一次操作上限；提交已开始时仍需核对最终状态 |
 | `maxSkills` | `500` | 本地及来源目录结果上限 |
-| `maxFileBytes` | `2097152` | 单个文件上限，2 MiB |
+| `maxFileBytes` | `10485760` | 新下载/安装内容的单个文件准入上限，10 MiB；可设至 100 MiB，且不得大于 `maxBundleBytes` |
 | `maxBundleBytes` | `104857600` | 技能总大小上限，100 MiB |
 | `maxBundleFiles` | `20000` | 技能文件数上限；配置上限 50000，适合模板/素材型技能 |
 | `maxRepositoryEntries` | `30000` | GitHub 完整树条目上限；截断树不用于判定更新 |
+| `maxRepositoryArchiveBytes` | `268435456` | 仓库归档下载上限，256 MiB；按整个仓库计算，不再借用技能总大小 |
+| `maxRepositoryExpandedBytes` | `536870912` | 仓库归档展开上限，512 MiB；与技能准入限额独立 |
 | `checkConcurrency` | `3` | 网络检查/下载并发，1–6 |
 | `githubTokenEnv` | `''` | 可选：一个**环境变量名**（如 `GITHUB_TOKEN`），插件仅在请求 `api.github.com` 时读取并附带它，用于提高每小时额度；默认空表示绝不读取任何凭据。填 token 值本身会被拒绝 |
 
