@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { Fiber } from '@deepseek-ai/cordis'
-import { HostConnectionService as ConnectionRegistry, serverResponseSchema } from '@deepseek-ai/dsh-client-connection'
+import { ConnectionAuthentication, HostConnectionService as ConnectionRegistry, serverResponseSchema } from '@deepseek-ai/dsh-client-connection'
 import type { HostConnectionHandle, PeerScope, Principal } from '@deepseek-ai/dsh-client-connection'
 import { describe, expect, it, vi } from 'vitest'
 import * as plugin from '../src/index.js'
@@ -32,7 +32,10 @@ async function host(order: 'gateway-first' | 'plugin-first' = 'gateway-first') {
     fibers.push(await ctx.plugin({ name: 'test-owned-connection', apply(ctx: Context) {
       // No carrier or credentials are opened here. Only the real exported
       // registry/Peer/Fiber dispatch is exercised; packed tests cover real auth.
-      new ConnectionRegistry(ctx, [], {} as ConstructorParameters<typeof ConnectionRegistry>[2])
+      new ConnectionAuthentication(ctx)
+      ctx.inject(['connection:authentication'], (connectionCtx) => {
+        new ConnectionRegistry(connectionCtx, [])
+      })
     } }))
     const connection = ctx.get('connection') as HostConnectionHandle
     const shared = connection.createSharedFetchHandler('/api')

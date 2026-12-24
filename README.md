@@ -199,6 +199,12 @@ https://github.com/skillre/dsh-plugin-skills-manager
 - 未对目录执行 fsync，不宣称经过验证的掉电级持久性。强杀或无法安全回滚会保留锁、日志、staging 和备份，必须先保留证据再人工恢复，不可盲删。
 - 取消请求可能发生在提交之后；应刷新目录并检查备份，不能把取消响应当作“未发生变更”。
 
+## DSH 0.4 兼容迁移
+
+- 目标运行版本为 DSH `0.4.0-alpha.1`（Cordis `4.2.2-alpha.3`、React `19.3.1`、schemastery `3.20.2-alpha.3`）；`engines.dsh` 声明为 `^0.4.0-alpha.1`。
+- 工作区目录改为从 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)` 解析，不再读取已在 `0.4.0-alpha.1` 移除的 `Workspace.path`；按 `workspaceId` 管理项目级技能根目录的行为保持不变。
+- 本地类型检查、96 项自动化测试、`publint` 与打包清单检查通过；构建 tarball 在临时 `DSH_HOME` 的非 Desktop profile 中由 `0.4.0-alpha.1` CLI 安装、组合并移除，临时目录与进程在验证后清理。
+
 ## 验证与限制
 
 已在 **2026-11-08** 重新 Inspect 并实挂当前 DSH **0.2.2-rc.1**（cordis 4.1.0），并把设置页统一到宿主设置页设计语言；详情页继续使用「一张图」展示契约。本地类型检查、构建、publint、打包检查和 **88 项自动化测试**通过（含 **20 项真实 ConnectionRegistry 运输层回归**、**14 项 GitHub 来源/限流/归档兜底回归**、**7 项 well-known/归档回归**、**10 项批量/备份/移动/安装/对比回归**、**5 项检索命中与安装冲突决策回归**、**3 项 Client 设置页注册/生命周期回归**等）。自有临时非 Desktop profile 的预最终包逐字节核对了全部 **42 个 packed 文件**，并验证真实 Gateway `settings/describe` 与 Desktop welcome 实际调用 `llm/listConfigurableProviders`、插件 list/detail/check/remove/restore 的实际文件与指纹、仍安装插件时真实 Host 重启后的欢迎方法与 fixture 保留、卸载后依赖/选择/组合/插件路径缺失，以及再次启动后两个 Gateway 方法继续成功；所有自有 CLI 进程真实关闭并核实组 `ESRCH` 后，才按 owner/UID/规范路径删除测试 root 并核实 `ENOENT`。另在真实 DSH Web 页面（自有临时非 Desktop profile + 真实 Chrome/CDP）验证：左侧栏**不存在**技能入口；设置侧栏出现「技能管理」并提供图标与管理页；页面标题与导航名一致、卡片/标签页/标题使用宿主设置页尺寸与圆角、三个数量卡片是可点击按钮且点击后正确筛选（只读筛选带可清除标签）；「技能检索」→「查看并安装」一步进入完整审阅（自动解析仓库、展示 `SKILL.md`、资源与安装位置）；关闭再启用插件两轮后设置条目与页面都恢复，控制台无错误。旧版只测插件自身 RPC 的记录不是本版本兼容证明。

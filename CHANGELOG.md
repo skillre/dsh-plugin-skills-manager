@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 — DSH 0.4.0-alpha.1 migration
+
+- **Workspace directories follow the DSH 0.4 environment contract.** `workspaceRegistry.list()` no longer exposes `Workspace.path`; the plugin now resolves each workspace's directory with `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`. Project-scoped skill roots selected by `workspaceId` keep working, including multiple workspaces with distinct default environments.
+- **Declarations align with the running alpha line.** `engines.dsh` is now `^0.4.0-alpha.1`; development dependencies align with Cordis `4.2.2-alpha.3`, schemastery `3.20.2-alpha.3`, React `19.3.1` and `dsh-client-connection` `0.4.0-alpha.1`, with the React peer moved to `^19.3.1`.
+- **Tests cover the migrated seams.** The real Connection test fixture now creates `ConnectionAuthentication` and the two-argument `HostConnectionService`; a regression verifies workspace paths come from each default environment. Local typecheck, 96 tests, `publint`/packaging and a throwaway-profile tarball install/composition/removal check on DSH `0.4.0-alpha.1` pass.
+
 ## 0.5.2 — validated update plans and tree-faithful archive fallback
 
 - **Large remote updates are diagnosed before confirmation.** Every skill admission limit now produces a structured `LimitViolation` with the offending path, actual size/count, configured limit and remediation. The RPC error envelope forwards `details.violations`, and the update/skill cards distinguish “available” from “available but blocked by settings”.

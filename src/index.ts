@@ -23,7 +23,15 @@ interface ToolDefinition {
 interface Tools { register(definition: ToolDefinition): () => void }
 interface Approval { request(request: { agent: object; toolName: string; callId: string; reason: string; displayReason: { en: string; zh: string }; signal: AbortSignal }): Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'> }
 interface Registry { list(options: { cwd?: string; signal: AbortSignal }): Promise<RegistrySkill[]>; get(name: string, options: { cwd?: string; signal: AbortSignal }): Promise<{ content: string } | undefined> }
-interface Workspaces { list(): WorkspaceChoice[] }
+interface WorkspaceRecord {
+  readonly id: string
+  readonly title: string
+  readonly defaultEnvironmentId: string
+}
+interface Workspaces {
+  list(): WorkspaceRecord[]
+  readonly environments: { mainDirectory(id: string): string }
+}
 function service<T>(ctx: Context, key: string): T | undefined { return ctx.get(key) as T | undefined }
 
 declare module '@deepseek-ai/cordis' { interface Context { skillreSkillsManager: SkillsManager } }
@@ -33,7 +41,15 @@ export function apply(ctx: Context, rawConfig: Partial<ManagerConfig> = {}): voi
   const connection = service<HostConnection>(ctx, 'connection')
   if (!connection?.fetch?.register) throw new Error('Skills Manager requires the current DSH Connection exact Fetch-route registry.')
   const hooks: ManagerHooks = {
-    workspaces: () => (service<Workspaces>(ctx, 'workspaceRegistry')?.list() ?? []).map(item => ({ id: item.id, title: item.title, path: item.path })),
+    workspaces: () => {
+      const registry = service<Workspaces>(ctx, 'workspaceRegistry')
+      if (!registry?.environments?.mainDirectory) return []
+      return registry.list().map(item => ({
+        id: item.id,
+        title: item.title,
+        path: registry.environments.mainDirectory(item.defaultEnvironmentId),
+      }))
+    },
     registryList: async (cwd: string | undefined, signal: AbortSignal) => service<Registry>(ctx, 'skills')?.list({ signal, ...(cwd ? { cwd } : {}) }) ?? [],
     registryGet: async (skillName: string, cwd: string | undefined, signal: AbortSignal) => service<Registry>(ctx, 'skills')?.get(skillName, { signal, ...(cwd ? { cwd } : {}) }),
   }
